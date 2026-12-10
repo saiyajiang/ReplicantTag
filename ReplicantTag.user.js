@@ -2,7 +2,7 @@
 // @name         ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @name:zh-CN   ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @namespace    https://github.com/saiyajiang/ReplicantTag
-// @version      1.5.2
+// @version      1.6.0
 // @description  给视频或评论对应的用户打标记：自动记录昵称与UID；标记视频时同时记录标题、BV号与视频时间，标记评论时记录评论内容。标记可下拉复用，一个用户可有多个标记；标记直接显示在评论区行右侧、视频卡片UP名右侧、播放页昵称右侧，支持隐身模式一键隐藏全部痕迹，支持导出/导入备份。采用浮层渲染，不向页面插入任何节点。支持B站视频页、用户空间页、视频卡片与评论区，后续将扩展至更多站点。本脚本由 AI 编写。
 // @description:en  Tag users behind videos or comments: auto-record nickname & UID; for videos it also keeps the title, BV id and publish date, for comments it keeps the comment text. Tags are reusable from a dropdown and a user can carry several at once. Rendered in a standalone overlay layer (no DOM injected into the page): beside the comment level badge, under video card titles, and at the left edge of the UP panel. Stealth mode hides everything, JSON export/import included. Bilibili only for now. This script is written by AI.
 // @author       saiyajiang
@@ -65,13 +65,25 @@
   const SHADOW_CACHE_TTL = 4000;   // shadow root 列表缓存有效期，避免每次扫描全量遍历 DOM
   const VIEW_MARGIN = 200;         // 视口外这么多像素内的锚点仍参与定位，之外的直接跳过计算
 
-  // 楼中楼（子回复）的昵称有时是 space 链接，有时只带 data-user-id / data-mid
+  // 候选元素：昵称不一定是 <a>，B站各版本用过 span / div / 自定义组件；
+  // 也不一定有 href，UID 可能挂在自身或近祖先的 data-* 上。
+  // 收集后统一用 uidFromChain 过滤，能取到 UID 的才成为锚点。
   const LINK_SEL = [
     'a[href*="space.bilibili.com"]',
     'a[data-user-id]', 'a[data-mid]', 'a[data-uid]',
-    '[data-user-id][class*="name"]', '[data-mid][class*="name"]',
-    '[class*="user-name"][data-user-id]', '[class*="reply-user"][data-user-id]',
+    '[data-user-id]', '[data-mid]', '[data-uid]', '[data-user-mid]',
+    '[class*="user-name"]', '[class*="nickname"]', '[class*="author-name"]',
+    '.sub-reply-user-name', '.reply-user-name', '.up-name', '.name',
   ].join(',');
+  // 昵称兜底查找用的选择器（在锚点附近找文字）
+  const NICK_SEL = [
+    '[class*="user-name"]', '[class*="nickname"]', '[class*="author-name"]',
+    '[class*="user-nick"]', '.sub-reply-user-name', '.reply-user-name', '.up-name', '.name',
+  ];
+  // 只有播放器接近铺满视口（或页面带网页全屏类名）才按全屏处理，
+  // 否则普通播放页的播放器会误伤评论区标记。
+  const WEBFS_RATIO = 0.8;
+  const WEBFS_CLS = /(widescreen|webfullscreen|web-fullscreen|fullscreen|player-full|mode-wide)/i;
   const CARD_SEL = ['bili-video-card', '.bili-video-card', '.video-card', '.small-item'];
   const UP_SEL = [
     '.up-panel-container', '.up-info-container', '.up-detail-container', '.up-info--container',
@@ -341,14 +353,82 @@
     return fresh.length || nodes.length;
   }
 
-  // 元素 -> 昵称文本。textOf 会递归遍历子树，缓存后扫描时不再重复计算。
+  // UID -> 昵称：跨扫描持久。某处曾取到昵称，同 UID 的其他锚点都能回填，
+  // 即使那一处此刻没有昵称链接（如只有头像、或昵称被折叠）。
+  const uidNickMap = new Map();
+
+  // 元素 -> 昵称文本。
+  // 关键：空结果绝不缓存。B站昵称常是异步渲染的，第一次扫描时文字还没插入，
+  // 若缓存了空串，之后昵称出现也永远显示不出来（这正是"部分不显示昵称"的根因）。
   const nickCache = new WeakMap();
 
+  // 整段就是描述性文字时才过滤；昵称里含"头像"等字眼（如"头像老哥"）是合法的
+  const NON_NICK = /^(头像|封面|头像图片|图片|点击查看|查看主页|个人空间|进入空间|点击跳转|avatar|cover|logo|image|photo)$/i;
+
+  function shortNick(s) {
+    const t = String(s || '').replace(/^@/, '').replace(/\s+/g, ' ').trim();
+    if (!t || t.length > 30 || NON_NICK.test(t)) return '';
+    return t;
+  }
+
+  function attrNick(el) {
+    if (!el || !el.getAttribute) return '';
+    for (const k of ['title', 'aria-label', 'data-name', 'data-nickname', 'data-user-name', 'alt']) {
+      const v = el.getAttribute(k);
+      const n = shortNick(v);
+      if (n) return n;
+    }
+    return '';
+  }
+
+  // 若元素是个大容器（如带 data-user-id 的整条评论），textOf 会抓到整段正文，
+  // 这时优先取内部真正的昵称元素，避免把评论内容当昵称。
+  function bestNick(el) {
+    let t = shortNick(textOf(el)) || attrNick(el);
+    if (!t || t.length > 24) {
+      let found = null;
+      try { found = el.querySelector && el.querySelector(NICK_SEL.join(',')); } catch (e) { /* 忽略 */ }
+      const t2 = found && found !== el ? (shortNick(textOf(found)) || attrNick(found)) : '';
+      if (t2 && (!t || t2.length < t.length)) t = t2;
+    }
+    return t;
+  }
+
+  // 在锚点附近（自身 → 兄弟 → 父容器 → 上溯几层）找昵称文字
   function nickOf(el) {
     if (!el) return '';
     if (nickCache.has(el)) return nickCache.get(el);
-    const v = (textOf(el) || el.getAttribute('title') || '').replace(/^@/, '').trim().slice(0, 60);
-    try { nickCache.set(el, v); } catch (e) { /* 忽略 */ }
+
+    let v = bestNick(el);
+
+    // 锚点是头像/图标链接时，文字常在兄弟节点或父容器的 name 元素里
+    if (!v) {
+      const p = el.parentElement;
+      if (p) {
+        let found = null;
+        try { found = p.querySelector(NICK_SEL.join(',')); } catch (e) { /* 忽略 */ }
+        if (found && found !== el) v = shortNick(textOf(found)) || attrNick(found);
+      }
+    }
+    if (!v) {
+      // 上溯几层，在容器里找昵称元素（限制深度，避免抓到评论正文）
+      let cur = el.parentElement;
+      for (let i = 0; i < 4 && cur && !v; i++) {
+        let found = null;
+        try { found = cur.querySelector(NICK_SEL.join(',')); } catch (e) { /* 忽略 */ }
+        if (found && found !== el) v = shortNick(textOf(found)) || attrNick(found);
+        cur = cur.parentElement;
+      }
+    }
+    if (!v) {
+      // 图片 alt 常就是昵称
+      try {
+        const img = el.querySelector && el.querySelector('img[alt]');
+        if (img) v = attrNick(img);
+      } catch (e) { /* 忽略 */ }
+    }
+
+    if (v) { try { nickCache.set(el, v); } catch (e) { /* 忽略 */ } }
     return v;
   }
 
@@ -461,14 +541,40 @@
     return m ? m[1] : '';
   }
 
+  const UID_ATTRS = ['data-user-id', 'data-mid', 'data-uid', 'data-user-mid', 'data-uid-str'];
+
   // 楼中楼昵称未必有 space 链接，可能只有 data-user-id / data-mid
   function uidFromEl(el) {
     if (!el || !el.getAttribute) return '';
-    for (const k of ['data-user-id', 'data-mid', 'data-uid', 'data-user-mid']) {
+    for (const k of UID_ATTRS) {
       const v = el.getAttribute(k);
       if (v && /^\d{2,}$/.test(String(v).trim())) return String(v).trim();
     }
     return uidFromHref(hrefOf(el));
+  }
+
+  // UID 有时挂在祖先容器上（昵称元素自身只有 class），上溯几层找
+  function uidFromChain(el) {
+    if (!el) return '';
+    let cur = el;
+    for (let i = 0; i < 5 && cur; i++) {
+      // 大评论容器上的 data-* 不能套给容器里的每一条回复
+      if (cur.nodeType === 1) {
+        try { if (matches(cur, COMMENT_ROOT_SEL)) break; } catch (e) { /* 忽略 */ }
+      }
+      const u = uidFromEl(cur);
+      if (u) return u;
+      let next = cur.parentElement;
+      if (!next) {
+        // 跨 shadow boundary 继续往上找
+        try {
+          const rn = cur.getRootNode && cur.getRootNode();
+          if (rn && rn.host) next = rn.host;
+        } catch (e) { /* 忽略 */ }
+      }
+      cur = next;
+    }
+    return '';
   }
 
   function hrefOf(a) {
@@ -541,7 +647,9 @@
         return { scene: 'comment', host: a.parentElement || a };
       }
     }
-    return null;
+    // 最终兜底：容器类名再特殊，只要能取到 UID 且有昵称，就给一个通用用户场景，
+    // 保证"至少有标记入口"，不让用户因为选择器没覆盖而完全无法标记。
+    return { scene: 'user', host: a.parentElement || a };
   }
 
   function findLevel(a) {
@@ -573,6 +681,20 @@
       if (!r.width && !r.height) return null;
       return r;
     } catch (e) { return null; }
+  }
+
+  // 有些昵称元素自身是 display:contents / 宽高为 0（文字在伪元素或子节点里），
+  // 直接跳过就会丢失标记入口；上溯几层找到有尺寸的容器作为几何参考。
+  function rectOfAnchored(el) {
+    const r = rectOf(el);
+    if (r) return r;
+    let cur = el && el.parentElement;
+    for (let i = 0; i < 3 && cur; i++) {
+      const rr = rectOf(cur);
+      if (rr && rr.width && rr.height) return rr;
+      cur = cur.parentElement;
+    }
+    return null;
   }
 
   // 头像链接没有昵称文字，不能作为锚点。除了自身 class，还要看近几层祖先：
@@ -733,6 +855,25 @@
 
   function buildCtx(rec) {
     const host = rec.host;
+    if (rec.scene === 'user') {
+      // 通用兜底：按页面类型推断留痕内容，尽量仍能记下有用信息
+      const cmt = commentContent(host);
+      if (cmt) {
+        return {
+          type: 'comment', content: cmt, bv: currentBV(), title: currentTitle(),
+          videoTime: currentPubDate(), url: location.href,
+        };
+      }
+      if (isSpacePage()) {
+        return { type: 'space', content: '', bv: '', title: rec.nick || currentTitle(), videoTime: '', url: location.href };
+      }
+      return {
+        type: 'video', bv: bvFromHost(host) || currentBV(),
+        title: textOf(findCardTitle(host)) || currentTitle(),
+        videoTime: textOf(deepFindFirst(host && (host.shadowRoot || host), PUBDATE_SEL)) || currentPubDate(),
+        content: '', url: location.href,
+      };
+    }
     if (rec.scene === 'space') {
       return {
         type: 'space',
@@ -900,15 +1041,26 @@
 
   function invalidatePlayerEls() { playerEls = null; }
 
-  // 返回当前视口坐标系下、足够大的播放器矩形（网页全屏时它就是整个视口）
+  // 页面根节点带网页全屏类名时，明确处于全屏态
+  function hasWebFsClass() {
+    try {
+      return WEBFS_CLS.test(String(document.documentElement.className || '')) ||
+        WEBFS_CLS.test(String(document.body.className || ''));
+    } catch (e) { return false; }
+  }
+
+  // 只有在明确的全屏态才返回播放器矩形。
+  // 上一版用 0.3 阈值，普通播放页的播放器（约占视口 70%）也会被当成全屏区域，
+  // 导致播放器附近的评论/UP 标记被误隐藏 —— 这正是"部分不显示标记选项"的一个来源。
   function playerRects(vw, vh) {
+    const cls = hasWebFsClass();
     const out = [];
     for (const el of getPlayerEls()) {
       const r = rectOf(el);
       if (!r) continue;
-      // 过小的浮窗/画中画不算，避免误伤普通页面上的标记
-      if (r.width < vw * 0.3 || r.height < vh * 0.3) continue;
       if (r.right < 0 || r.left > vw || r.bottom < 0 || r.top > vh) continue;
+      const nearlyFull = r.width >= vw * WEBFS_RATIO && r.height >= vh * WEBFS_RATIO;
+      if (!cls && !nearlyFull) continue; // 普通播放页：不把播放器当禁区
       out.push(r);
     }
     return out;
@@ -917,9 +1069,15 @@
   // 定位参考元素
   function refRects(rec) {
     const a = rec.a;
-    let aRect = null;
-    try { aRect = a.getBoundingClientRect(); } catch (e) { /* 忽略 */ }
+    const aRect = rectOfAnchored(a);
     if (!aRect) return null;
+
+    if (rec.scene === 'user') {
+      // 通用兜底：不深搜卡片结构，直接放到行右侧，保证标记可见且开销最小
+      let cont = null;
+      try { cont = rec.host && rec.host.getBoundingClientRect(); } catch (e) { /* 忽略 */ }
+      return { main: aRect, container: (cont && cont.width ? cont : null), mode: 'right' };
+    }
 
     if (rec.scene === 'comment') {
       const lv = rec.level || findLevel(a);
@@ -1125,10 +1283,9 @@
 
       if (!rec.a.isConnected) { jobs.push({ rec: rec, box: box, hide: true }); return; }
 
-      // 快速剔除：先用锚点自身的矩形判断是否在视口附近，远离视口就不再做昂贵计算
-      let aRect = null;
-      try { aRect = rec.a.getBoundingClientRect(); } catch (e) { /* 忽略 */ }
-      if (!aRect || (!aRect.width && !aRect.height)) { jobs.push({ rec: rec, box: box, hide: true }); return; }
+      // 快速剔除：先用锚点（或其容器）的矩形判断是否在视口附近
+      const aRect = rectOfAnchored(rec.a);
+      if (!aRect) { jobs.push({ rec: rec, box: box, hide: true }); return; }
       if (aRect.bottom < -VIEW_MARGIN || aRect.top > vh + VIEW_MARGIN) {
         jobs.push({ rec: rec, box: box, hide: true });
         return;
@@ -1228,25 +1385,30 @@
       for (const a of as) {
         // shadow 缓存里可能残留已卸载组件的 shadowRoot，其中的链接不能复活
         if (!a.isConnected) continue;
-        const uid = uidFromEl(a);
+        const uid = uidFromChain(a);
         if (!uid) continue;
         // 空间页里，主人的视频卡片、动态全都同 UID，只在昵称处标一次，避免满屏重复
         if (ownerUid && uid === ownerUid && !isSpaceOwnerEl(a)) continue;
-        const rect = rectOf(a);
-        // 完全不可见（无尺寸）的链接跳过：多为隐藏的重复节点
+        const rect = rectOfAnchored(a);
+        // 完全不可见（自身与近祖先都无尺寸）的节点跳过：多为隐藏的重复节点
         if (!rect) continue;
-        // 已在追踪中：只需更新矩形用于去重，跳过 classify / textOf 等昂贵计算
+        // 已在追踪中：跳过 classify 等昂贵计算，但昵称若还是空的必须重试
+        // （B站昵称异步渲染，首次扫描常拿不到文字）
         const known = targets.get(a);
         if (known) {
+          let nick = known.nick;
+          if (!nick) {
+            nick = nickOf(a);
+            if (nick) { known.nick = nick; known.rev = -1; } // 触发 chip 重绘
+          }
           cands.push({
-            a: a, uid: known.uid, nick: known.nick, scene: known.scene, host: known.host,
+            a: a, uid: known.uid, nick: nick, scene: known.scene, host: known.host,
             rect: rect, isAvatar: known.isAvatar || false, cached: true,
             near: rect.top > -VIEW_MARGIN && rect.top < vh + VIEW_MARGIN,
           });
           continue;
         }
         const c = classifyLoose(a);
-        if (!c) continue;
         const nick = nickOf(a);
         cands.push({
           a: a, uid: uid, nick: nick, scene: c.scene, host: c.host, rect: rect,
@@ -1269,12 +1431,22 @@
 
     // 2) 昵称回填：头像链接没有文字，用同 UID 的昵称链接补齐
     const nickMap = new Map();
+    // 2a) 先放入历史映射 + 已保存过标记的用户昵称（最可靠的兜底）
+    uidNickMap.forEach((v, k) => nickMap.set(k, v));
+    Object.keys(store.users || {}).forEach((uid) => {
+      const n = store.users[uid] && store.users[uid].nickname;
+      if (n && (!nickMap.has(uid) || n.length > nickMap.get(uid).length)) nickMap.set(uid, n);
+    });
     for (const c of cands) {
       if (!c.nick) continue;
       const cur = nickMap.get(c.uid);
       if (!cur || c.nick.length > cur.length) nickMap.set(c.uid, c.nick);
     }
-    for (const c of cands) if (!c.nick && nickMap.has(c.uid)) c.nick = nickMap.get(c.uid);
+    const fillNick = (list) => {
+      for (const c of list) if (!c.nick && nickMap.has(c.uid)) c.nick = nickMap.get(c.uid);
+    };
+    fillNick(cands);
+    for (const c of cands) if (c.nick) uidNickMap.set(c.uid, c.nick);
 
     // 3) 同一 UID 按空间去重：一处只留一个锚点
     const byUid = new Map();
@@ -1284,6 +1456,8 @@
     }
     const kept = [];
     byUid.forEach((list) => { kept.push.apply(kept, dedupeAnchors(list)); });
+    // 去重后补一次：保留下来的可能是头像链接，昵称需要回填
+    fillNick(kept);
 
     // 3b) 数量上限：视口内 + 刚展开的新节点优先，避免长列表把楼中楼挤出去
     if (kept.length > MAX_TARGETS) {
