@@ -649,7 +649,7 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   assert(rt.targets.size === 3, '识别出 3 个评论锚点，实际 ' + rt.targets.size);
   assert(visibleCount() === 3, '普通播放页：播放器下方的评论标记正常显示，实际 ' + visibleCount());
   assert(rt.isFullscreenAPI() === false, '未进入真全屏');
-  assert(rt.playerRects(1440, 900).length === 1, '检测到播放器区域（普通模式）');
+  assert(rt.playerRects(1440, 900).length === 0, '普通播放页：播放器不被误判为全屏禁区');
 
   // === 网页全屏：B站用 CSS 把播放器铺满视口，并给 html 加 class ===
   playerRect = { x: 0, y: 0, left: 0, top: 0, right: 1440, bottom: 900, width: 1440, height: 900 };
@@ -689,6 +689,131 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   assert(overlay.style.display === 'none', '隐身模式依然隐藏全部');
   toggle[1]();
   assert(overlay.style.display !== 'none', '再次切换恢复');
+}
+
+/* ==================================================================== */
+/*  场景 G：昵称兜底 / 标记入口兜底                                        */
+/* ==================================================================== */
+{
+  const html = `<!doctype html><html><head><title>兜底测试 - 哔哩哔哩</title></head><body>
+  <div class="video-info"><h1 class="video-title">兜底测试</h1></div>
+  <div id="comment">
+    <bili-comment id="g1"></bili-comment>
+    <bili-comment id="g2"></bili-comment>
+    <bili-comment id="g3"></bili-comment>
+    <div id="g4" class="odd-wrapper"></div>
+    <bili-comment id="g5"></bili-comment>
+    <bili-comment id="g6"></bili-comment>
+  </div>
+  </body></html>`;
+  const dom = new JSDOM(html, { url: 'https://www.bilibili.com/video/BV1GJ411x7h7', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const { window } = dom; const doc = window.document;
+  const { mem } = stubGM(window);
+  window.innerWidth = 1440; window.innerHeight = 900;
+
+  // g1：昵称异步渲染 —— 首次扫描时 span 里还没有文字
+  const g1 = doc.getElementById('g1');
+  const s1 = g1.attachShadow({ mode: 'open' });
+  s1.innerHTML = `<div class="comment-wrap">
+    <div class="user-info"><a href="//space.bilibili.com/7001" class="user-name" id="g1-name"></a><span class="level">Lv4</span></div>
+    <bili-rich-text><span>异步昵称评论</span></bili-rich-text>
+  </div>`;
+  rect(s1.querySelector('.user-name'), 160, 100, 90, 16);
+  rect(s1.querySelector('.level'), 255, 100, 30, 16);
+  rect(g1, 90, 90, 900, 100);
+
+  // g2：只有头像链接，昵称在兄弟 span 里（没有同 UID 的昵称链接）
+  const g2 = doc.getElementById('g2');
+  const s2 = g2.attachShadow({ mode: 'open' });
+  s2.innerHTML = `<div class="comment-wrap">
+    <div class="user-info">
+      <a href="//space.bilibili.com/7002" class="bili-avatar"><img alt="头像老哥"></a>
+      <span class="user-name">头像老哥</span>
+    </div>
+    <bili-rich-text><span>只有头像链接</span></bili-rich-text>
+  </div>`;
+  rect(s2.querySelector('.bili-avatar'), 100, 200, 48, 48);
+  rect(s2.querySelector('.user-name'), 160, 200, 90, 16);
+  rect(g2, 90, 190, 900, 100);
+
+  // g3：UID 挂在祖先容器，昵称元素自身既无 href 也无 data-*
+  const g3 = doc.getElementById('g3');
+  const s3 = g3.attachShadow({ mode: 'open' });
+  s3.innerHTML = `<div class="comment-wrap">
+    <div class="reply-item" data-user-id="7003">
+      <span class="user-name">祖先UID用户</span>
+    </div>
+    <bili-rich-text><span>UID 在祖先上</span></bili-rich-text>
+  </div>`;
+  rect(s3.querySelector('.user-name'), 160, 300, 90, 16);
+  rect(g3, 90, 290, 900, 100);
+
+  // g4：容器类名完全不含 comment / reply 关键词（classifyLoose 最终兜底）
+  const g4 = doc.getElementById('g4');
+  const s4 = g4.attachShadow({ mode: 'open' });
+  s4.innerHTML = `<div class="odd-wrapper"><a href="//space.bilibili.com/7004" class="user-name">冷门容器用户</a></div>`;
+  rect(s4.querySelector('.user-name'), 160, 400, 90, 16);
+  rect(g4, 90, 390, 900, 100);
+
+  // g5：昵称元素自身宽高为 0（display:contents 类场景），父容器才有尺寸
+  const g5 = doc.getElementById('g5');
+  const s5 = g5.attachShadow({ mode: 'open' });
+  s5.innerHTML = `<div class="comment-wrap"><div class="user-info"><a href="//space.bilibili.com/7005" class="user-name">零尺寸昵称</a></div></div>`;
+  rect(s5.querySelector('.user-name'), 160, 500, 0, 0);
+  rect(s5.querySelector('.user-info'), 150, 495, 200, 30);
+  rect(g5, 90, 490, 900, 100);
+
+  // g6：只有头像链接、页面上也取不到昵称，靠「已保存过的用户昵称」回填
+  const g6 = doc.getElementById('g6');
+  const s6 = g6.attachShadow({ mode: 'open' });
+  s6.innerHTML = `<div class="comment-wrap"><a href="//space.bilibili.com/7006" class="bili-avatar"><img></a></div>`;
+  rect(s6.querySelector('.bili-avatar'), 100, 600, 48, 48);
+  rect(g6, 90, 590, 900, 100);
+  window.GM_setValue('ReplicantTag_store_v1', JSON.stringify({
+    users: { '7006': { nickname: '历史记录里的昵称', tags: ['老标记'], items: [] } },
+    tagLib: [], settings: { stealth: false, enabled: true, dim: false, offset: { x: 0, y: 0 } }, rev: 0,
+  }));
+
+  // g4 移出评论区大容器，才能真正走到 classifyLoose 的 user 兜底
+  doc.body.appendChild(g4);
+
+  await new Promise((r) => setTimeout(r, 80));
+  window.eval(src);
+  await new Promise((r) => setTimeout(r, 80));
+
+  const rt = window.__rt;
+  console.log('--- 场景 G：昵称 / 入口兜底 ---');
+  const byUid = (u) => Array.from(rt.targets.values()).filter((x) => x.uid === u);
+
+  // === 入口兜底：5 类「以前会漏」的结构都要有锚点 ===
+  assert(byUid('7001').length === 1, '异步昵称（初始无文字）仍有标记入口');
+  assert(byUid('7002').length === 1, '只有头像链接、无昵称链接时仍有标记入口');
+  assert(byUid('7003').length === 1, 'UID 只在祖先容器上时仍能识别并给入口');
+  assert(byUid('7004').length === 1, '容器类名不含 comment/reply 时走通用 user 兜底，仍有入口');
+  assert(byUid('7005').length === 1, '昵称元素自身零尺寸时借父容器矩形，仍有入口');
+
+  // === 昵称兜底 ===
+  assert(byUid('7002')[0].nick === '头像老哥', '头像链接从兄弟 name 元素拿到昵称: ' + byUid('7002')[0].nick);
+  assert(byUid('7003')[0].nick === '祖先UID用户', '祖先 UID 场景昵称正确: ' + byUid('7003')[0].nick);
+  assert(byUid('7004')[0].nick === '冷门容器用户', '通用 user 场景昵称正确');
+  assert(byUid('7004')[0].scene === 'user', '通用兜底场景标记为 user');
+  assert(byUid('7005')[0].nick === '零尺寸昵称', '零尺寸锚点昵称正确');
+
+  // === 关键回归：空昵称绝不缓存，文字后出现要能补上 ===
+  assert(byUid('7001')[0].nick === '', '首次扫描时昵称确实为空（模拟异步渲染）');
+  s1.getElementById('g1-name').textContent = '后来才出现的昵称';
+  rt.scan();
+  assert(byUid('7001')[0].nick === '后来才出现的昵称',
+         '昵称异步出现后重扫能补上（空结果未缓存）: ' + byUid('7001')[0].nick);
+
+  // === 已保存用户的昵称回填：当前锚点取不到文字时，从存储里补 ===
+  const r6 = byUid('7006')[0];
+  assert(!!r6, '仅有头像的锚点被识别');
+  assert(r6.nick === '历史记录里的昵称', '从已保存用户记录回填昵称: ' + r6.nick);
+  r6.box.querySelector('.rt-mini').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  const p6 = doc.querySelector('.rt-panel');
+  assert(!!p6 && /历史记录里的昵称/.test(p6.textContent), '仅有头像的锚点点开面板显示正确昵称');
+  assert(/老标记/.test(p6.textContent), '该用户的历史标记也正常显示');
 }
 
 console.log(fails ? ('\nFAILED: ' + fails) : '\nALL PASS');
