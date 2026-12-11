@@ -2,7 +2,7 @@
 // @name         ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @name:zh-CN   ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @namespace    https://github.com/saiyajiang/ReplicantTag
-// @version      1.6.0
+// @version      1.6.1
 // @description  给视频或评论对应的用户打标记：自动记录昵称与UID；标记视频时同时记录标题、BV号与视频时间，标记评论时记录评论内容。标记可下拉复用，一个用户可有多个标记；标记直接显示在评论区行右侧、视频卡片UP名右侧、播放页昵称右侧，支持隐身模式一键隐藏全部痕迹，支持导出/导入备份。采用浮层渲染，不向页面插入任何节点。支持B站视频页、用户空间页、视频卡片与评论区，后续将扩展至更多站点。本脚本由 AI 编写。
 // @description:en  Tag users behind videos or comments: auto-record nickname & UID; for videos it also keeps the title, BV id and publish date, for comments it keeps the comment text. Tags are reusable from a dropdown and a user can carry several at once. Rendered in a standalone overlay layer (no DOM injected into the page): beside the comment level badge, under video card titles, and at the left edge of the UP panel. Stealth mode hides everything, JSON export/import included. Bilibili only for now. This script is written by AI.
 // @author       saiyajiang
@@ -80,6 +80,30 @@
     '[class*="user-name"]', '[class*="nickname"]', '[class*="author-name"]',
     '[class*="user-nick"]', '.sub-reply-user-name', '.reply-user-name', '.up-name', '.name',
   ];
+  // 顶部导航的「动态」「关注」等 hover 下拉框：里面是 UP 主/视频列表，
+  // 带 space 链接但不该被标记（浮层会盖在下拉菜单上，且那些不是当前内容的用户）。
+  const HEADER_ROOT_SEL = [
+    '#bili-header-container', '.bili-header', '.bili-header__bar', '.bili-header__channel',
+    '.mini-header', 'header', '[id*="bili-header"]', '[class*="bili-header"]',
+  ];
+  const DROPDOWN_PANEL_SEL = [
+    '.right-entry__panel', '.bili-header__dropdown', '.header-dropdown',
+    '[class*="dropdown"]', '[class*="popover"]', '[class*="popper"]',
+    '[class*="panel-popup"]', '[class*="hover-panel"]', '[class*="float-panel"]',
+    '[class*="channel-panel"]', '[class*="header-panel"]', '[class*="nav-popup"]',
+    '.v-popover', '.bili-popover', '[data-popper-placement]', '[role="menu"]',
+  ];
+  // 类名/属性已明确指向动态、关注下拉的，不管是否挂在 header 树内都排除
+  const EXPLICIT_DROPDOWN_SEL = [
+    '[class*="dynamic-panel"]', '[class*="dynamic-dropdown"]', '[class*="dynamic-list"]',
+    '[class*="dynamic-popup"]', '[class*="dynamic-float"]', '[class*="dynamic-popover"]',
+    '[class*="follow-panel"]', '[class*="follow-list"]', '[class*="follow-dropdown"]',
+    '[class*="follow-popup"]', '[class*="attention-panel"]', '[class*="attention-list"]',
+    '[class*="attention-dropdown"]', '[class*="feed-panel"]',
+    '[data-popper-placement][class*="follow"]', '[data-popper-placement][class*="dynamic"]',
+    '[data-popper-placement][class*="attention"]',
+  ];
+
   // 只有播放器接近铺满视口（或页面带网页全屏类名）才按全屏处理，
   // 否则普通播放页的播放器会误伤评论区标记。
   const WEBFS_RATIO = 0.8;
@@ -120,7 +144,7 @@
   let storeRev = store.rev || 0;
 
   function blankStore() {
-    return { users: {}, tagLib: [], settings: { stealth: false, enabled: true, dim: false, offset: { x: 0, y: 0 } }, rev: 0 };
+    return { users: {}, tagLib: [], settings: { stealth: false, enabled: true, dim: false, hideDropdown: true, offset: { x: 0, y: 0 } }, rev: 0 };
   }
 
   function readStore() {
@@ -133,7 +157,7 @@
       return {
         users: (o && o.users) || {},
         tagLib: (o && o.tagLib) || [],
-        settings: Object.assign({ stealth: false, enabled: true, dim: false, offset: { x: 0, y: 0 } }, (o && o.settings) || {}),
+        settings: Object.assign({ stealth: false, enabled: true, dim: false, hideDropdown: true, offset: { x: 0, y: 0 } }, (o && o.settings) || {}),
         rev: (o && o.rev) || 0,
       };
     } catch (e) {
@@ -650,6 +674,26 @@
     // 最终兜底：容器类名再特殊，只要能取到 UID 且有昵称，就给一个通用用户场景，
     // 保证"至少有标记入口"，不让用户因为选择器没覆盖而完全无法标记。
     return { scene: 'user', host: a.parentElement || a };
+  }
+
+  // 顶部「动态」「关注」等 hover 下拉框里的用户不是当前内容的用户，
+  // 浮层也不该盖在下拉菜单上。ancestors() 已跨 shadow boundary。
+  function isInDropdown(el) {
+    const chain = ancestors(el);
+    let inHeader = false;
+    let hasPanel = false;
+    for (const x of chain) {
+      if (!x || x.nodeType !== 1) continue;
+      try {
+        // 类名明确是动态 / 关注面板：直接排除，不管挂在哪
+        if (matches(x, EXPLICIT_DROPDOWN_SEL)) return true;
+      } catch (e) { /* 忽略 */ }
+      try {
+        if (!inHeader && matches(x, HEADER_ROOT_SEL)) inHeader = true;
+        if (!hasPanel && matches(x, DROPDOWN_PANEL_SEL)) hasPanel = true;
+      } catch (e) { /* 忽略 */ }
+    }
+    return inHeader && hasPanel;
   }
 
   function findLevel(a) {
@@ -1385,6 +1429,8 @@
       for (const a of as) {
         // shadow 缓存里可能残留已卸载组件的 shadowRoot，其中的链接不能复活
         if (!a.isConnected) continue;
+        // 顶部动态 / 关注下拉框内不显示标记（可在菜单里关闭此规则）
+        if (store.settings.hideDropdown !== false && isInDropdown(a)) continue;
         const uid = uidFromChain(a);
         if (!uid) continue;
         // 空间页里，主人的视频卡片、动态全都同 UID，只在昵称处标一次，避免满屏重复
@@ -1879,6 +1925,7 @@
           h('button', { class: 'rt-btn', id: 'rt-btn-stealth', text: visibilityLabel(), onclick: (ev) => { toggleStealth(); ev.target.textContent = visibilityLabel(); } }),
           h('button', { class: 'rt-btn', id: 'rt-btn-enable', text: store.settings.enabled ? '页面渲染：开' : '页面渲染：关', onclick: (ev) => { toggleEnabled(); ev.target.textContent = store.settings.enabled ? '页面渲染：开' : '页面渲染：关'; } }),
           h('button', { class: 'rt-btn', id: 'rt-btn-dim', text: store.settings.dim ? '标记显示：半透明' : '标记显示：常显', onclick: (ev) => { toggleDim(); ev.target.textContent = store.settings.dim ? '标记显示：半透明' : '标记显示：常显'; } }),
+          h('button', { class: 'rt-btn', id: 'rt-btn-dropdown', text: dropdownLabel(), onclick: (ev) => { toggleDropdown(); ev.target.textContent = dropdownLabel(); } }),
           h('button', { class: 'rt-btn', text: '位置微调', onclick: askOffset }),
           h('button', { class: 'rt-btn', text: '重置偏移', onclick: resetOffset }),
           h('button', { class: 'rt-btn', text: '清理样式残留', onclick: purgeCSS }),
@@ -1895,7 +1942,7 @@
             },
           }),
         ]),
-        h('div', { class: 'rt-dim', text: '显示/隐藏：切换页面上标记的显示（隐藏时照常记录）。页面渲染：完全停止浮层，用于排查页面异常。' }),
+        h('div', { class: 'rt-dim', text: '显示/隐藏：切换页面上标记的显示（隐藏时照常记录）。下拉框内不显示标记：排除顶部「动态」「关注」等 hover 面板里的用户。页面渲染：完全停止浮层，用于排查页面异常。' }),
         listBox,
         fileInput,
       ]),
@@ -2174,6 +2221,7 @@
       refreshVisibilityMenu();
       menuLabel('render', '页面渲染：' + (store.settings.enabled ? '开' : '关') + '（排查用）', toggleEnabled);
       menuLabel('dim', '标记显示：' + (store.settings.dim ? '半透明' : '常显'), toggleDim);
+      refreshDropdownMenu();
       menuLabel('purge', '清理历史留痕中的样式代码', purgeCSS);
       menuLabel('offset', '位置微调（整体偏移）', askOffset);
       menuLabel('resetOffset', '重置位置偏移', resetOffset);
@@ -2228,6 +2276,25 @@
     menuLabel('dim', '标记显示：' + (store.settings.dim ? '半透明' : '常显'), toggleDim);
   }
 
+  function dropdownLabel() {
+    return store.settings.hideDropdown !== false
+      ? '下拉框内不显示标记：开（当前不显示）'
+      : '下拉框内不显示标记：关（当前显示）';
+  }
+
+  function refreshDropdownMenu() {
+    menuLabel('dropdown', dropdownLabel(), toggleDropdown);
+  }
+
+  function toggleDropdown() {
+    // 与 scan() 的判断保持一致：只有显式 false 才算「关」
+    store.settings.hideDropdown = !(store.settings.hideDropdown !== false);
+    saveStore();
+    refreshDropdownMenu();
+    scan(); // 立即重新扫描，让下拉框里的标记马上出现 / 消失
+    toast(store.settings.hideDropdown ? '动态/关注下拉框内不再显示标记' : '下拉框内恢复显示标记');
+  }
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
   } else {
@@ -2258,5 +2325,8 @@
     isFullscreenAPI: isFullscreenAPI,
     playerRects: playerRects,
     invalidatePlayerEls: invalidatePlayerEls,
+    isInDropdown: isInDropdown,
+    toggleDropdown: toggleDropdown,
+    dropdownLabel: dropdownLabel,
   };
 })();
