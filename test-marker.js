@@ -284,7 +284,7 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   assert(pUp.left === 302, 'UP 标记仍在面板最左内侧: ' + JSON.stringify(pUp));
 
   // 修复 4：菜单显示当前状态（显示/隐藏）
-  const visMenu = () => menus.filter((m) => m[0] && /显示标记|隐藏标记/.test(m[0]) && !/removed/.test(m[0])).pop();
+  const visMenu = () => menus.filter((m) => m[0] && /^(隐藏标记|显示标记)（当前：/.test(m[0]) && !/removed/.test(m[0])).pop();
   assert(!!visMenu(), '存在显示/隐藏菜单项');
   assert(/当前：显示中/.test(visMenu()[0]), '初始状态显示「当前：显示中」: ' + visMenu()[0]);
   assert(/^隐藏标记/.test(visMenu()[0]), '当前可见时菜单提示的是「隐藏标记」');
@@ -814,6 +814,110 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   const p6 = doc.querySelector('.rt-panel');
   assert(!!p6 && /历史记录里的昵称/.test(p6.textContent), '仅有头像的锚点点开面板显示正确昵称');
   assert(/老标记/.test(p6.textContent), '该用户的历史标记也正常显示');
+}
+
+/* ==================================================================== */
+/*  场景 H：动态 / 关注下拉框内不显示标记                                  */
+/* ==================================================================== */
+{
+  const html = `<!doctype html><html><head><title>下拉框测试 - 哔哩哔哩</title></head><body>
+  <div id="bili-header-container">
+    <div class="bili-header__bar">
+      <div class="right-entry">
+        <div class="right-entry__outside">动态</div>
+        <div class="right-entry__panel dynamic-panel" id="dyn-panel">
+          <a href="//space.bilibili.com/8001" class="user-name" id="dyn-user">动态里的UP</a>
+        </div>
+      </div>
+      <div class="right-entry">
+        <div class="right-entry__outside">关注</div>
+        <div class="right-entry__panel follow-panel" id="fol-panel">
+          <a href="//space.bilibili.com/8002" class="user-name" id="fol-user">关注列表UP</a>
+        </div>
+      </div>
+      <bili-header-dropdown id="shadow-dd"></bili-header-dropdown>
+    </div>
+  </div>
+  <!-- 通过 portal 挂到 body 下的显式动态面板（不在 header 树内） -->
+  <div class="dynamic-panel" id="portal-panel">
+    <a href="//space.bilibili.com/8004" class="user-name" id="portal-user">传送面板UP</a>
+  </div>
+  <div id="comment"><bili-comment id="h-normal"></bili-comment></div>
+  </body></html>`;
+  const dom = new JSDOM(html, { url: 'https://www.bilibili.com/video/BV1GJ411x7h7', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const { window } = dom; const doc = window.document;
+  const { menus } = stubGM(window);
+  window.innerWidth = 1440; window.innerHeight = 900;
+
+  // header 内自定义组件，用户链接在 shadowRoot 里（验证 ancestors 跨 shadow boundary）
+  const dd = doc.getElementById('shadow-dd');
+  const dsr = dd.attachShadow({ mode: 'open' });
+  dsr.innerHTML = `<div class="header-dropdown"><a href="//space.bilibili.com/8003" class="user-name" id="shadow-user">组件里的UP</a></div>`;
+  const shadowUser = dsr.getElementById('shadow-user');
+
+  const normal = doc.getElementById('h-normal');
+  const nsr = normal.attachShadow({ mode: 'open' });
+  nsr.innerHTML = `<div class="comment-wrap">
+    <div class="user-info"><a href="//space.bilibili.com/8005" class="user-name">正常观众</a><span class="level">Lv3</span></div>
+    <bili-rich-text><span>正常评论</span></bili-rich-text>
+  </div>`;
+
+  const mkRect = (el, x, y, w, h) => rect(el, x, y, w, h);
+  mkRect(doc.getElementById('dyn-user'), 300, 60, 90, 16);
+  mkRect(doc.getElementById('dyn-panel'), 280, 40, 300, 200);
+  mkRect(doc.getElementById('fol-user'), 300, 60, 90, 16);
+  mkRect(doc.getElementById('fol-panel'), 280, 40, 300, 200);
+  mkRect(shadowUser, 300, 60, 90, 16);
+  mkRect(dd, 280, 40, 300, 200);
+  mkRect(doc.getElementById('portal-user'), 300, 60, 90, 16);
+  mkRect(doc.getElementById('portal-panel'), 280, 40, 300, 200);
+  mkRect(nsr.querySelector('.user-name'), 160, 400, 90, 16);
+  mkRect(nsr.querySelector('.level'), 255, 400, 30, 16);
+  mkRect(normal, 90, 390, 900, 100);
+
+  await new Promise((r) => setTimeout(r, 80));
+  window.eval(src);
+  await new Promise((r) => setTimeout(r, 80));
+
+  const rt = window.__rt;
+  console.log('--- 场景 H：动态 / 关注下拉框 ---');
+  const has = (u) => Array.from(rt.targets.values()).some((x) => x.uid === u);
+
+  // 判定函数本身
+  assert(rt.isInDropdown(doc.getElementById('dyn-user')) === true, '动态下拉内的用户被判定为下拉框');
+  assert(rt.isInDropdown(doc.getElementById('fol-user')) === true, '关注下拉内的用户被判定为下拉框');
+  assert(rt.isInDropdown(shadowUser) === true, 'shadowRoot 内的下拉用户也能跨边界判定');
+  assert(rt.isInDropdown(doc.getElementById('portal-user')) === true, 'portal 到 body 的显式动态面板同样被排除');
+  assert(rt.isInDropdown(nsr.querySelector('.user-name')) === false, '正常评论区用户不被误判');
+
+  // 默认：下拉框内无标记，正常评论区有
+  assert(!has('8001'), '动态下拉里的 UP 不显示标记');
+  assert(!has('8002'), '关注下拉里的 UP 不显示标记');
+  assert(!has('8003'), 'header 自定义组件下拉里的 UP 不显示标记');
+  assert(!has('8004'), 'portal 动态面板里的 UP 不显示标记');
+  assert(has('8005'), '正常评论区用户的标记照常显示');
+  assert(rt.targets.size === 1, '全页只剩 1 个正常锚点，实际 ' + rt.targets.size);
+
+  // 菜单显示当前状态
+  const ddMenu = () => menus.filter((m) => m[0] && /^下拉框内不显示标记/.test(m[0]) && !/removed/.test(m[0])).pop();
+  assert(!!ddMenu(), '菜单里有下拉框开关');
+  assert(/开（当前不显示）/.test(ddMenu()[0]), '默认状态显示「开（当前不显示）」: ' + ddMenu()[0]);
+  assert(rt.dropdownLabel().indexOf('当前不显示') !== -1, 'dropdownLabel 反映默认状态');
+
+  // 关掉规则：下拉框里的锚点应恢复
+  rt.toggleDropdown();
+  assert(rt.store().settings.hideDropdown === false, '开关写入设置');
+  assert(/关（当前显示）/.test(ddMenu()[0]), '切换后菜单显示「关（当前显示）」');
+  assert(has('8001') && has('8002') && has('8003') && has('8004'), '关闭规则后下拉框内锚点全部恢复');
+  assert(has('8005'), '正常评论区锚点不受影响');
+
+  // 再打开：立即清理，且不残留浮层框
+  rt.toggleDropdown();
+  assert(rt.store().settings.hideDropdown === true, '开关切回');
+  assert(rt.targets.size === 1, '重新开启后下拉框锚点被立即清理，实际 ' + rt.targets.size);
+  const overlay = doc.getElementById('rt-overlay');
+  const stale = Array.from(overlay.querySelectorAll('.rt-box')).filter((b) => /动态里的UP|关注列表UP|组件里的UP|传送面板UP/.test(b.textContent)).length;
+  assert(stale === 0, '下拉框对应的浮层框已移除，无残留，实际 ' + stale);
 }
 
 console.log(fails ? ('\nFAILED: ' + fails) : '\nALL PASS');
