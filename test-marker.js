@@ -920,6 +920,150 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   assert(stale === 0, '下拉框对应的浮层框已移除，无残留，实际 ' + stale);
 }
 
+/* ==================================================================== */
+/*  场景 I：标签管理 —— 常用排序 / 改名 / 合并                             */
+/* ==================================================================== */
+{
+  const html = `<!doctype html><html><head><title>标签管理测试 - 哔哩哔哩</title></head><body>
+  <div class="video-info"><h1 class="video-title">标签管理测试</h1></div>
+  <div id="comment"><bili-comment id="i1"></bili-comment></div>
+  </body></html>`;
+  const dom = new JSDOM(html, { url: 'https://www.bilibili.com/video/BV1GJ411x7h7', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const { window } = dom; const doc = window.document;
+  const { mem } = stubGM(window);
+  window.innerWidth = 1440; window.innerHeight = 900;
+
+  // 预置数据：搬运 3 人 / 广告号 2 人 / 干货 1 人 / 历史标签 0 人
+  const u = (uid, nick, tags, itemTags) => ({
+    uid, nickname: nick, tags, items: itemTags ? [{ id: 'it' + uid, type: 'comment', tags: itemTags, content: '留痕', at: 1 }] : [],
+    createdAt: 1, updatedAt: 1,
+  });
+  window.GM_setValue('ReplicantTag_store_v1', JSON.stringify({
+    users: {
+      '901': u('901', '甲', ['搬运', '广告号'], ['搬运']),
+      '902': u('902', '乙', ['搬运']),
+      '903': u('903', '丙', ['搬运', '干货'], ['搬运', '干货']),
+      '904': u('904', '丁', ['广告号']),
+    },
+    tagLib: ['历史标签', '干货', '广告号', '搬运'],
+    settings: { stealth: false, enabled: true, dim: false, hideDropdown: true, offset: { x: 0, y: 0 } }, rev: 0,
+  }));
+
+  const el = doc.getElementById('i1');
+  const sr = el.attachShadow({ mode: 'open' });
+  sr.innerHTML = `<div class="comment-wrap">
+    <div class="user-info"><a href="//space.bilibili.com/901" class="user-name">甲</a><span class="level">Lv3</span></div>
+    <bili-rich-text><span>测试评论</span></bili-rich-text>
+  </div>`;
+  rect(sr.querySelector('.user-name'), 160, 100, 90, 16);
+  rect(sr.querySelector('.level'), 255, 100, 30, 16);
+  rect(el, 90, 90, 900, 100);
+
+  await new Promise((r) => setTimeout(r, 80));
+  window.eval(src);
+  await new Promise((r) => setTimeout(r, 80));
+
+  const rt = window.__rt;
+  console.log('--- 场景 I：标签管理 ---');
+  const stats = () => rt.tagStats();
+  const names = () => stats().map((x) => x.name);
+  const stored = () => JSON.parse(mem['ReplicantTag_store_v1']);
+
+  // === 常用度排序 ===
+  assert(names().join(',') === '搬运,广告号,干货,历史标签', '按使用人数降序: ' + names().join(','));
+  assert(stats()[0].users === 3 && stats()[0].uses === 5, '搬运 3 人 / 5 次（含留痕）: ' + JSON.stringify(stats()[0]));
+  assert(stats()[1].users === 2, '广告号 2 人');
+  assert(stats()[2].users === 1 && stats()[2].uses === 2, '干货 1 人 / 2 次（含 1 次留痕）');
+  assert(stats()[3].users === 0, '历史标签未使用排最后');
+  assert(rt.sortedTagLib()[0] === '搬运', 'sortedTagLib 首位是最常用的搬运');
+
+  // === 下拉候选按常用优先 ===
+  rt.targets.forEach((rec) => { if (rec.box) { rec.box.querySelector('.rt-mini').dispatchEvent(new window.MouseEvent('click', { bubbles: true })); } });
+  const panel = doc.querySelector('.rt-panel:not(.rt-panel--mgr)');
+  assert(!!panel, '打开标记面板');
+  const input = panel.querySelector('.rt-input');
+  input.dispatchEvent(new window.Event('focus'));
+  const dropNames = Array.from(panel.querySelectorAll('.rt-drop-item .rt-drop-name')).map((x) => x.textContent);
+  assert(dropNames.join(',') === '搬运,广告号,干货,历史标签', '下拉候选常用优先: ' + dropNames.join(','));
+  assert(/3 人/.test(panel.querySelector('.rt-drop-count').textContent), '候选项显示使用人数');
+  // 关键词过滤仍生效
+  input.value = '干';
+  input.dispatchEvent(new window.Event('input'));
+  const filtered = Array.from(panel.querySelectorAll('.rt-drop-item .rt-drop-name')).map((x) => x.textContent);
+  assert(filtered.join(',') === '干货', '下拉支持关键词过滤: ' + filtered.join(','));
+  doc.dispatchEvent(new window.MouseEvent('keydown', { bubbles: true, key: 'Escape' }));
+
+  // === 改名（全局） ===
+  rt.renameTag('广告号', '营销号');
+  assert(names()[1] === '营销号', '改名后标签名变化，仍按频次排在第二: ' + names().join(','));
+  assert(stored().users['901'].tags.join(',') === '搬运,营销号', '用户 901 的标签已更新');
+  assert(stored().users['904'].tags.join(',') === '营销号', '用户 904 的标签已更新');
+  assert(stored().tagLib.indexOf('广告号') === -1 && stored().tagLib.indexOf('营销号') !== -1, '标签库已更新，旧名不残留');
+  assert(stored().users['901'].items[0].tags.join(',') === '搬运', '无关留痕未被改动');
+
+  // === 合并（目标已存在，需去重） ===
+  rt.renameTag('干货', '搬运');
+  assert(names().join(',') === '搬运,营销号,历史标签', '合并后干货消失: ' + names().join(','));
+  assert(stats()[0].users === 3, '合并后搬运仍是 3 人（丙已有搬运，不重复计数）');
+  assert(stats()[0].uses === 5, '干货引用与搬运共存处被去重，次数不虚增: ' + stats()[0].uses);
+  assert(stored().users['903'].tags.join(',') === '搬运', '用户 903 的标签去重为 [搬运]: ' + stored().users['903'].tags.join(','));
+  assert(stored().users['903'].items[0].tags.join(',') === '搬运', '留痕里的标签也合并去重');
+  assert(stored().tagLib.indexOf('干货') === -1, '标签库不含被合并的干货');
+
+  // === 合并到新名称 ===
+  rt.renameTag('营销号', '推广号');
+  assert(names().join(',') === '搬运,推广号,历史标签', '合并到新名称同样生效');
+
+  // === 全局删除 ===
+  const n = rt.deleteTagGlobally('历史标签');
+  assert(n === 0 && names().join(',') === '搬运,推广号', '未使用标签可被清理，不影响用户数据');
+
+  // === 管理面板 UI ===
+  rt.openManager();
+  const mgr = doc.querySelector('.rt-panel--mgr');
+  assert(!!mgr, '管理面板打开');
+  const tabs = Array.from(mgr.querySelectorAll('.rt-tab')).map((x) => x.textContent);
+  assert(tabs.join(',') === '用户列表,标签管理', '新增标签管理 Tab: ' + tabs.join(','));
+  const tagTab = mgr.querySelectorAll('.rt-tab')[1];
+  tagTab.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  const rows = () => Array.from(mgr.querySelectorAll('.rt-tagrow'));
+  const rowNames = () => rows().map((r) => r.querySelector('.rt-tag-t').textContent);
+  assert(rowNames().join(',') === '搬运,推广号', '标签页默认常用优先: ' + rowNames().join(','));
+  assert(/3 人/.test(rows()[0].querySelector('.rt-tagcount').textContent), '标签行显示使用人数');
+  assert(rows()[0].querySelectorAll('.rt-btn').length === 3, '每行有改名 / 合并 / 删除');
+
+  // 排序切换
+  const sortBtn = Array.from(mgr.querySelectorAll('.rt-btn')).find((b) => /^排序：/.test(b.textContent));
+  assert(!!sortBtn, '有排序切换按钮');
+  sortBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  assert(sortBtn.textContent === '排序：按名称', '切换为按名称排序');
+  sortBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+
+  // UI 改名：点「改名」→ 行内输入 → 确定
+  const btns = Array.from(rows()[0].querySelectorAll('.rt-btn'));
+  btns[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  const edit = mgr.querySelector('.rt-edit');
+  assert(!!edit && edit.value === '搬运', '改名行内输入框预填原名: ' + (edit && edit.value));
+  edit.value = '转载';
+  Array.from(rows()[0].querySelectorAll('.rt-btn')).find((b) => b.textContent === '确定')
+    .dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  assert(names()[0] === '转载', 'UI 改名已写入存储: ' + names().join(','));
+  assert(stored().users['901'].tags.indexOf('转载') !== -1, 'UI 改名同步到用户标签');
+
+  // UI 合并：点「合并」→ 选目标 → 确定
+  Array.from(rows()[0].querySelectorAll('.rt-btn'))[1].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  const sel = mgr.querySelector('.rt-select');
+  assert(!!sel, '合并行内出现目标选择框');
+  const opts = Array.from(sel.querySelectorAll('option')).map((o) => o.value);
+  assert(opts.indexOf('推广号') !== -1, '目标列表包含其他标签: ' + opts.join(','));
+  sel.value = '推广号';
+  Array.from(rows()[0].querySelectorAll('.rt-btn')).find((b) => b.textContent === '确定')
+    .dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  assert(names().join(',') === '推广号', 'UI 合并后只剩一个标签: ' + names().join(','));
+  assert(stats()[0].users === 4, '合并后推广号覆盖 4 位用户（901 重合处去重）: ' + stats()[0].users);
+  assert(rowNames().join(',') === '推广号', '面板列表同步刷新');
+}
+
 console.log(fails ? ('\nFAILED: ' + fails) : '\nALL PASS');
 process.exit(fails ? 1 : 0);
 })();
