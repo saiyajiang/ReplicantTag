@@ -2,7 +2,7 @@
 // @name         ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @name:zh-CN   ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @namespace    https://github.com/saiyajiang/ReplicantTag
-// @version      1.6.1
+// @version      1.7.0
 // @description  给视频或评论对应的用户打标记：自动记录昵称与UID；标记视频时同时记录标题、BV号与视频时间，标记评论时记录评论内容。标记可下拉复用，一个用户可有多个标记；标记直接显示在评论区行右侧、视频卡片UP名右侧、播放页昵称右侧，支持隐身模式一键隐藏全部痕迹，支持导出/导入备份。采用浮层渲染，不向页面插入任何节点。支持B站视频页、用户空间页、视频卡片与评论区，后续将扩展至更多站点。本脚本由 AI 编写。
 // @description:en  Tag users behind videos or comments: auto-record nickname & UID; for videos it also keeps the title, BV id and publish date, for comments it keeps the comment text. Tags are reusable from a dropdown and a user can carry several at once. Rendered in a standalone overlay layer (no DOM injected into the page): beside the comment level badge, under video card titles, and at the left edge of the UP panel. Stealth mode hides everything, JSON export/import included. Bilibili only for now. This script is written by AI.
 // @author       saiyajiang
@@ -221,6 +221,94 @@
     u.tags = u.tags.filter((t) => t !== tag);
     u.updatedAt = Date.now();
     saveStore();
+  }
+
+  /* ---------------- 标签库：统计 / 排序 / 改名 / 合并 ---------------- */
+
+  // 实时统计，不额外持久化计数字段，避免与 users 数据不一致。
+  // users = 带该标签的用户数；uses = 用户标签 + 留痕标签中出现总次数。
+  function tagStats() {
+    const map = new Map();
+    const ensure = (t) => {
+      if (!map.has(t)) map.set(t, { name: t, users: 0, uses: 0 });
+      return map.get(t);
+    };
+    (store.tagLib || []).forEach((t) => { if (t) ensure(t); });
+    Object.keys(store.users || {}).forEach((uid) => {
+      const u = store.users[uid];
+      if (!u) return;
+      (u.tags || []).forEach((t) => { if (t) { ensure(t).users++; ensure(t).uses++; } });
+      (u.items || []).forEach((it) => {
+        (it.tags || []).forEach((t) => { if (t) ensure(t).uses++; });
+      });
+    });
+    const out = Array.from(map.values());
+    // 常用的排前面：用户数 → 总使用次数 → 名称，保证顺序稳定
+    out.sort((a, b) => b.users - a.users || b.uses - a.uses || a.name.localeCompare(b.name, 'zh-CN'));
+    return out;
+  }
+
+  // 按常用度排序的标签名列表，供下拉候选与管理界面使用
+  function sortedTagLib() {
+    const stats = tagStats();
+    const rank = new Map(stats.map((s, i) => [s.name, i]));
+    return (store.tagLib || []).slice().sort((a, b) => (rank.get(a) == null ? 1e9 : rank.get(a)) - (rank.get(b) == null ? 1e9 : rank.get(b)));
+  }
+
+  // 把标签 from 换成 to。to 已存在时即为「合并」，自动去重。
+  // 覆盖：每个用户的 tags、每条留痕的 tags、标签库本身。
+  function renameTag(from, to) {
+    from = String(from || '').trim();
+    to = String(to || '').trim().split(/[,，;；|]+/)[0].trim();
+    if (!from || !to || from === to) return 0;
+    let n = 0;
+    const fix = (arr) => {
+      if (!arr || !arr.length) return arr;
+      const out = [];
+      let changed = false;
+      for (const t of arr) {
+        const v = t === from ? to : t;
+        if (v !== t) changed = true;
+        if (out.indexOf(v) === -1) out.push(v);
+        else changed = true; // 合并导致的去重也算一处改动
+      }
+      if (changed) n++;
+      return out;
+    };
+    Object.keys(store.users || {}).forEach((uid) => {
+      const u = store.users[uid];
+      if (!u) return;
+      if ((u.tags || []).indexOf(from) !== -1) u.tags = fix(u.tags);
+      (u.items || []).forEach((it) => {
+        if ((it.tags || []).indexOf(from) !== -1) it.tags = fix(it.tags);
+      });
+    });
+    const lib = [];
+    (store.tagLib || []).forEach((t) => {
+      const v = t === from ? to : t;
+      if (lib.indexOf(v) === -1) lib.push(v);
+    });
+    store.tagLib = lib;
+    saveStore();
+    return n;
+  }
+
+  // 全局删除标签（不动留痕本身，只去掉标签引用）
+  function deleteTagGlobally(tag) {
+    tag = String(tag || '').trim();
+    if (!tag) return 0;
+    let n = 0;
+    Object.keys(store.users || {}).forEach((uid) => {
+      const u = store.users[uid];
+      if (!u) return;
+      if ((u.tags || []).indexOf(tag) !== -1) { u.tags = u.tags.filter((t) => t !== tag); n++; }
+      (u.items || []).forEach((it) => {
+        if ((it.tags || []).indexOf(tag) !== -1) it.tags = it.tags.filter((t) => t !== tag);
+      });
+    });
+    store.tagLib = (store.tagLib || []).filter((t) => t !== tag);
+    saveStore();
+    return n;
   }
 
   function removeItem(uid, id) {
@@ -1671,21 +1759,26 @@
 
     function renderDrop() {
       const kw = input.value.trim().toLowerCase();
-      const list = store.tagLib.filter((t) => !kw || t.toLowerCase().indexOf(kw) >= 0).slice(-30).reverse();
+      // 按常用度排序（tagStats 已按用户数/次数降序），再按关键词过滤取前 30
+      const stats = tagStats();
+      const list = stats.filter((s) => !kw || s.name.toLowerCase().indexOf(kw) >= 0).slice(0, 30);
       while (drop.firstChild) drop.removeChild(drop.firstChild);
       if (!list.length) { hideDrop(); return; }
-      list.forEach((t) => {
+      list.forEach((s) => {
         drop.appendChild(h('div', {
           class: 'rt-drop-item',
           onmousedown: (ev) => {
             ev.preventDefault();
             const cur = input.value.trim();
-            const parts = cur ? cur.split(/[,，;；|]+/).map((s) => s.trim()).filter(Boolean) : [];
-            if (parts.indexOf(t) === -1) parts.push(t);
+            const parts = cur ? cur.split(/[,，;；|]+/).map((s2) => s2.trim()).filter(Boolean) : [];
+            if (parts.indexOf(s.name) === -1) parts.push(s.name);
             input.value = parts.join('，');
             renderDrop();
           },
-        }, [t]));
+        }, [
+          h('span', { class: 'rt-drop-name', text: s.name }),
+          h('span', { class: 'rt-drop-count', text: s.users ? s.users + ' 人' : '未使用' }),
+        ]));
       });
       drop.style.display = 'block';
     }
@@ -1852,10 +1945,22 @@
   function openManager() {
     if (mgr) { mgr.remove(); mgr = null; }
     const listBox = h('div', { class: 'rt-mgr-list' });
+    const tagBox = h('div', { class: 'rt-tagadmin' });
     const search = h('input', { class: 'rt-input', type: 'text', placeholder: '搜索昵称 / UID / 标记' });
+    const tagSearch = h('input', { class: 'rt-input', type: 'text', placeholder: '搜索标签' });
+    let tab = 'users';
+    let sortMode = 'freq';   // freq = 常用优先；name = 按名称
+    let editing = null;      // { name, mode: 'rename' | 'merge' }
+
+    const rankMap = () => {
+      const m = new Map();
+      tagStats().forEach((s, i) => m.set(s.name, i));
+      return m;
+    };
 
     const renderList = () => {
       const kw = search.value.trim().toLowerCase();
+      const rank = rankMap();
       const arr = Object.keys(store.users).map((k) => store.users[k]);
       arr.sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0));
       const filtered = arr.filter((u) => {
@@ -1876,7 +1981,9 @@
           delUser,
         ]);
 
-        const tagNodes = (u.tags || []).map((t) => {
+        // 用户身上的标签也按常用度排序，与下拉候选一致
+        const tags = (u.tags || []).slice().sort((a, b) => (rank.get(a) == null ? 1e9 : rank.get(a)) - (rank.get(b) == null ? 1e9 : rank.get(b)));
+        const tagNodes = tags.map((t) => {
           const x = h('span', { class: 'rt-tag-x', title: '删除标记', text: '×' });
           x.addEventListener('click', () => { removeTag(u.uid, t); renderList(); });
           return h('span', { class: 'rt-tag' }, [h('span', { class: 'rt-tag-t', text: t }), x]);
@@ -1899,15 +2006,121 @@
       });
     };
 
+    const renderTags = () => {
+      const kw = tagSearch.value.trim().toLowerCase();
+      let stats = tagStats();
+      if (sortMode === 'name') stats = stats.slice().sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+      const all = stats;
+      const filtered = all.filter((s) => !kw || s.name.toLowerCase().indexOf(kw) >= 0);
+      while (tagBox.firstChild) tagBox.removeChild(tagBox.firstChild);
+      const totalUses = all.reduce((n, s) => n + s.uses, 0);
+      tagBox.appendChild(h('div', {
+        class: 'rt-dim',
+        text: '共 ' + all.length + ' 个标签 / ' + Object.keys(store.users).length + ' 位用户 / 累计 ' + totalUses + ' 次使用' +
+          (sortMode === 'freq' ? '　·　常用优先' : '　·　按名称'),
+      }));
+      if (!filtered.length) { tagBox.appendChild(h('div', { class: 'rt-empty', text: '没有标签' })); return; }
+
+      filtered.forEach((s) => {
+        const row = h('div', { class: 'rt-tagrow' });
+
+        if (editing && editing.name === s.name) {
+          const mode = editing.mode;
+          const inp = h('input', { class: 'rt-input rt-edit', type: 'text', placeholder: mode === 'merge' ? '可直接输入新名称' : '新名称' });
+          inp.value = mode === 'rename' ? s.name : '';
+          let sel = null;
+          if (mode === 'merge') {
+            sel = h('select', { class: 'rt-select' });
+            sel.appendChild(h('option', { value: '', text: '选择要合并到的标签…' }));
+            all.filter((x) => x.name !== s.name).forEach((x) => {
+              sel.appendChild(h('option', { value: x.name, text: x.name + '（' + x.users + ' 人）' }));
+            });
+            sel.appendChild(h('option', { value: '__new__', text: '＋ 用新名称（右侧输入）' }));
+          }
+          const cancel = h('button', { class: 'rt-btn', text: '取消', onclick: () => { editing = null; renderTags(); } });
+          const ok = h('button', { class: 'rt-btn rt-btn--primary', text: '确定' });
+          ok.addEventListener('click', () => {
+            let to;
+            if (mode === 'rename') to = inp.value.trim();
+            else if (sel.value === '__new__' || !sel.value) to = inp.value.trim();
+            else to = sel.value;
+            if (!to) { toast('请输入或选择目标标签'); return; }
+            if (to === s.name) { editing = null; renderTags(); return; }
+            const n = renameTag(s.name, to);
+            editing = null;
+            renderTags();
+            renderList();
+            toast('「' + s.name + '」→「' + to + '」，已更新 ' + n + ' 处');
+          });
+          row.appendChild(h('span', { class: 'rt-tag' }, [h('span', { class: 'rt-tag-t', text: s.name })]));
+          if (sel) row.appendChild(sel);
+          row.appendChild(inp);
+          row.appendChild(ok);
+          row.appendChild(cancel);
+          tagBox.appendChild(row);
+          if (mode === 'rename') setTimeout(() => { try { inp.focus(); inp.select(); } catch (e) { /* 忽略 */ } }, 20);
+          return;
+        }
+
+        row.appendChild(h('span', { class: 'rt-tag' }, [h('span', { class: 'rt-tag-t', text: s.name })]));
+        row.appendChild(h('span', { class: 'rt-tagcount', text: s.users + ' 人 · ' + s.uses + ' 次' }));
+        const editBtn = h('button', { class: 'rt-btn rt-btn--sm', text: '改名' });
+        editBtn.addEventListener('click', () => { editing = { name: s.name, mode: 'rename' }; renderTags(); });
+        const mergeBtn = h('button', { class: 'rt-btn rt-btn--sm', text: '合并' });
+        mergeBtn.addEventListener('click', () => { editing = { name: s.name, mode: 'merge' }; renderTags(); });
+        const delBtn = h('button', { class: 'rt-btn rt-btn--sm rt-btn--danger', text: '删除' });
+        delBtn.addEventListener('click', () => {
+          if (!window.confirm('从所有用户与留痕中彻底移除标签「' + s.name + '」？留痕本身不会删除。')) return;
+          const n = deleteTagGlobally(s.name);
+          renderTags();
+          renderList();
+          toast('已删除标签「' + s.name + '」，影响 ' + n + ' 位用户');
+        });
+        row.appendChild(editBtn);
+        row.appendChild(mergeBtn);
+        row.appendChild(delBtn);
+        tagBox.appendChild(row);
+      });
+    };
+
     const fileInput = h('input', { type: 'file', accept: '.json,application/json', style: 'display:none' });
     fileInput.addEventListener('change', () => {
       const f = fileInput.files && fileInput.files[0];
       if (!f) return;
       const fr = new FileReader();
-      fr.onload = () => { importJSON(String(fr.result), renderList); };
+      fr.onload = () => { importJSON(String(fr.result), () => { renderList(); renderTags(); }); };
       fr.readAsText(f);
       fileInput.value = '';
     });
+
+    const tabUsers = h('button', { class: 'rt-tab rt-tab--on', text: '用户列表' });
+    const tabTags = h('button', { class: 'rt-tab', text: '标签管理' });
+    const userView = h('div', {}, [
+      h('div', { class: 'rt-input-row' }, [search]),
+      h('div', { class: 'rt-dim', text: '显示/隐藏：切换页面上标记的显示（隐藏时照常记录）。下拉框内不显示标记：排除顶部「动态」「关注」等 hover 面板里的用户。页面渲染：完全停止浮层，用于排查页面异常。' }),
+      listBox,
+    ]);
+    const sortBtn = h('button', { class: 'rt-btn', text: '排序：常用优先' });
+    sortBtn.addEventListener('click', () => {
+      sortMode = sortMode === 'freq' ? 'name' : 'freq';
+      sortBtn.textContent = sortMode === 'freq' ? '排序：常用优先' : '排序：按名称';
+      renderTags();
+    });
+    const tagView = h('div', { style: 'display:none' }, [
+      h('div', { class: 'rt-input-row' }, [tagSearch, sortBtn]),
+      h('div', { class: 'rt-dim', text: '改名 = 全局重命名；合并 = 把左侧标签并入目标标签（自动去重，含历史留痕）。标签按使用人数优先排序，下拉候选同样常用优先。' }),
+      tagBox,
+    ]);
+    const setTab = (t) => {
+      tab = t;
+      tabUsers.className = 'rt-tab' + (t === 'users' ? ' rt-tab--on' : '');
+      tabTags.className = 'rt-tab' + (t === 'tags' ? ' rt-tab--on' : '');
+      userView.style.display = t === 'users' ? '' : 'none';
+      tagView.style.display = t === 'tags' ? '' : 'none';
+      if (t === 'tags') renderTags(); else renderList();
+    };
+    tabUsers.addEventListener('click', () => setTab('users'));
+    tabTags.addEventListener('click', () => setTab('tags'));
 
     const mgrHd = h('div', { class: 'rt-panel-hd' }, [
       h('span', { class: 'rt-panel-title', text: '标记管理' }),
@@ -1918,7 +2131,9 @@
     mgr = h('div', { class: 'rt-panel rt-panel--mgr' }, [
       mgrHd,
       h('div', { class: 'rt-panel-bd' }, [
-        h('div', { class: 'rt-input-row' }, [search]),
+        h('div', { class: 'rt-tabs' }, [tabUsers, tabTags]),
+        userView,
+        tagView,
         h('div', { class: 'rt-actions' }, [
           h('button', { class: 'rt-btn', text: '导出 JSON', onclick: exportJSON }),
           h('button', { class: 'rt-btn', text: '导入 JSON', onclick: () => fileInput.click() }),
@@ -1937,25 +2152,25 @@
                 store = blankStore();
                 saveStore();
                 renderList();
+                renderTags();
                 toast('已清空');
               }
             },
           }),
         ]),
-        h('div', { class: 'rt-dim', text: '显示/隐藏：切换页面上标记的显示（隐藏时照常记录）。下拉框内不显示标记：排除顶部「动态」「关注」等 hover 面板里的用户。页面渲染：完全停止浮层，用于排查页面异常。' }),
-        listBox,
         fileInput,
       ]),
     ]);
 
     search.addEventListener('input', renderList);
+    tagSearch.addEventListener('input', renderTags);
     document.documentElement.appendChild(mgr);
-    const w = 520, hh = Math.min(600, window.innerHeight - 80);
+    const w = 560, hh = Math.min(600, window.innerHeight - 80);
     mgr.style.left = Math.max(8, (window.innerWidth - w) / 2) + 'px';
     mgr.style.top = Math.max(8, (window.innerHeight - hh) / 2) + 'px';
     mgr.style.maxHeight = hh + 'px';
     makeDraggable(mgr, mgrHd);
-    renderList();
+    setTab(tab);
   }
 
   function importJSON(text, done) {
@@ -2091,7 +2306,7 @@
       '.rt-mini{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:9px;background:#fb7299;color:#fff!important;font-size:12px;font-weight:500;line-height:18px;cursor:pointer;user-select:none;box-shadow:0 1px 5px rgba(0,0,0,.45)}',
       '.rt-mini--add{background:#fff;color:#fb7299!important;border:1px solid #fb7299;box-shadow:0 1px 5px rgba(0,0,0,.45)}',
       '.rt-panel{position:fixed;z-index:2147483100;width:360px;max-height:72vh;overflow:auto;background:#fff;color:#222;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.28);font-size:13px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;line-height:1.5}',
-      '.rt-panel--mgr{width:520px}',
+      '.rt-panel--mgr{width:560px}',
       '.rt-panel-hd{position:sticky;top:0;display:flex;align-items:center;gap:8px;padding:10px 12px;background:#fb7299;color:#fff;font-weight:600;border-radius:10px 10px 0 0;cursor:move;user-select:none;-webkit-user-select:none}',
       '.rt-panel-title{flex:none}',
       '.rt-panel-tip{flex:1;color:#ffe3ec!important;font-size:11px;font-weight:400;opacity:.9}',
@@ -2147,6 +2362,20 @@
       '.rt-mgr-item{border:1px solid #f0f0f0;border-radius:8px;padding:8px 10px;margin-bottom:8px}',
       '.rt-mgr-hd{display:flex;flex-wrap:wrap;gap:8px;align-items:center}',
       '.rt-mgr-x{margin-left:auto;color:#c00;cursor:pointer;font-size:12px}',
+      '.rt-tabs{display:flex;gap:6px;border-bottom:1px solid #f0f0f0;margin-bottom:10px}',
+      '.rt-tab{height:30px;padding:0 14px;border:0;border-bottom:2px solid transparent;background:transparent;color:#888;font-size:13px;cursor:pointer}',
+      '.rt-tab:hover{color:#fb7299}',
+      '.rt-tab--on{color:#fb7299;border-bottom-color:#fb7299;font-weight:600}',
+      '.rt-tagadmin{margin-top:10px;max-height:46vh;overflow:auto}',
+      '.rt-tagrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 4px;border-bottom:1px dashed #f0f0f0}',
+      '.rt-tagrow .rt-tag{flex:none;max-width:180px}',
+      '.rt-tagcount{color:#999;font-size:11px;flex:1;min-width:80px}',
+      '.rt-btn--sm{height:24px;padding:0 8px;font-size:11px}',
+      '.rt-edit{width:150px;height:26px;font-size:12px}',
+      '.rt-select{height:26px;max-width:170px;border:1px solid #dcdfe6;border-radius:6px;font-size:12px;color:#222;background:#fff}',
+      '.rt-drop-item{display:flex;align-items:center;justify-content:space-between;gap:8px;overflow:visible;white-space:normal;text-overflow:clip}',
+      '.rt-drop-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.rt-drop-count{color:#aaa;font-size:11px;flex:none}',
       '.rt-toast{position:fixed;left:50%;bottom:40px;transform:translateX(-50%) translateY(20px);background:rgba(0,0,0,.8);color:#fff;padding:8px 14px;border-radius:18px;font-size:13px;z-index:2147483200;opacity:0;transition:.2s;pointer-events:none}',
       '.rt-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}',
     ].join('\n');
@@ -2328,5 +2557,10 @@
     isInDropdown: isInDropdown,
     toggleDropdown: toggleDropdown,
     dropdownLabel: dropdownLabel,
+    tagStats: tagStats,
+    sortedTagLib: sortedTagLib,
+    renameTag: renameTag,
+    deleteTagGlobally: deleteTagGlobally,
+    openManager: openManager,
   };
 })();
