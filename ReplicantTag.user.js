@@ -2,7 +2,7 @@
 // @name         ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @name:zh-CN   ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @namespace    https://github.com/saiyajiang/ReplicantTag
-// @version      1.7.0
+// @version      1.7.1
 // @description  给视频或评论对应的用户打标记：自动记录昵称与UID；标记视频时同时记录标题、BV号与视频时间，标记评论时记录评论内容。标记可下拉复用，一个用户可有多个标记；标记直接显示在评论区行右侧、视频卡片UP名右侧、播放页昵称右侧，支持隐身模式一键隐藏全部痕迹，支持导出/导入备份。采用浮层渲染，不向页面插入任何节点。支持B站视频页、用户空间页、视频卡片与评论区，后续将扩展至更多站点。本脚本由 AI 编写。
 // @description:en  Tag users behind videos or comments: auto-record nickname & UID; for videos it also keeps the title, BV id and publish date, for comments it keeps the comment text. Tags are reusable from a dropdown and a user can carry several at once. Rendered in a standalone overlay layer (no DOM injected into the page): beside the comment level badge, under video card titles, and at the left edge of the UP panel. Stealth mode hides everything, JSON export/import included. Bilibili only for now. This script is written by AI.
 // @author       saiyajiang
@@ -84,7 +84,13 @@
   // 带 space 链接但不该被标记（浮层会盖在下拉菜单上，且那些不是当前内容的用户）。
   const HEADER_ROOT_SEL = [
     '#bili-header-container', '.bili-header', '.bili-header__bar', '.bili-header__channel',
-    '.mini-header', 'header', '[id*="bili-header"]', '[class*="bili-header"]',
+    '.mini-header', '[id*="bili-header"]', '[class*="bili-header"]',
+  ];
+  // 评论区容器（用于「评论区优先」判定，避免被下拉框规则误伤）
+  const COMMENT_AREA_SEL = [
+    'bili-comment', 'bili-comment-thread-renderer', 'bili-comment-reply-renderer',
+    'bili-comment-sub-reply', '#comment', '#commentapp', '.comment-list', '.reply-wrap',
+    '[class*="comment-area"]', '[class*="sub-reply"]', '[class*="reply-list"]',
   ];
   const DROPDOWN_PANEL_SEL = [
     '.right-entry__panel', '.bili-header__dropdown', '.header-dropdown',
@@ -383,7 +389,7 @@
   let shadowCacheAt = 0;
   const observedRoots = new WeakSet();
   const pendingAddedNodes = [];
-  const MAX_PENDING_NODES = 400;
+  const MAX_PENDING_NODES = 1200;  // 楼中楼一次展开可能插入几百个节点，不能截断掉带 shadowRoot 的
   const MAX_SHADOW_ROOTS = 800;  // 缓存膨胀到这个量级就强制全量重建，清掉已卸载组件的残留
 
   function onRootMutation(muts) {
@@ -399,7 +405,7 @@
       if (m.removedNodes && m.removedNodes.length) dirty = true;
     }
     if (pendingAddedNodes.length > MAX_PENDING_NODES) pendingAddedNodes.length = MAX_PENDING_NODES;
-    if (dirty) scheduleScan();
+    if (dirty) { noteBurst(); scheduleScan(); }
   }
 
   // MutationObserver 不会跨 shadow boundary，必须给每个 shadowRoot 单独挂
@@ -448,7 +454,7 @@
     const fresh = [];
     const queue = nodes.slice();
     let guard = 0;
-    while (queue.length && guard++ < 2000) {
+    while (queue.length && guard++ < 4000) {
       const n = queue.shift();
       if (!n || n.nodeType !== 1) continue;
       if (n.shadowRoot && shadowCache.indexOf(n.shadowRoot) === -1) {
@@ -766,22 +772,25 @@
 
   // 顶部「动态」「关注」等 hover 下拉框里的用户不是当前内容的用户，
   // 浮层也不该盖在下拉菜单上。ancestors() 已跨 shadow boundary。
+  //
+  // 关键：**评论区优先**。B站评论项里常有 <header>、popover、dropdown、
+  // [role=menu] 等类名（"更多操作"菜单、@提示、表情面板），若只看类名就排除，
+  // 会把大量楼中楼评论误判成顶部下拉框 —— 这是"楼中楼经常不显示"的主因。
   function isInDropdown(el) {
     const chain = ancestors(el);
-    let inHeader = false;
-    let hasPanel = false;
+    let inHeader = false, hasPanel = false, explicit = false, inComment = false;
     for (const x of chain) {
       if (!x || x.nodeType !== 1) continue;
-      try {
-        // 类名明确是动态 / 关注面板：直接排除，不管挂在哪
-        if (matches(x, EXPLICIT_DROPDOWN_SEL)) return true;
-      } catch (e) { /* 忽略 */ }
+      try { if (!inComment && matches(x, COMMENT_AREA_SEL)) inComment = true; } catch (e) { /* 忽略 */ }
+      try { if (!explicit && matches(x, EXPLICIT_DROPDOWN_SEL)) explicit = true; } catch (e) { /* 忽略 */ }
       try {
         if (!inHeader && matches(x, HEADER_ROOT_SEL)) inHeader = true;
         if (!hasPanel && matches(x, DROPDOWN_PANEL_SEL)) hasPanel = true;
       } catch (e) { /* 忽略 */ }
     }
-    return inHeader && hasPanel;
+    if (inComment) return false;          // 评论区里的用户一律保留标记入口
+    if (explicit) return true;            // 明确是动态/关注面板（含 portal 到 body 的）
+    return inHeader && hasPanel;          // 顶部导航树 + 浮层面板
   }
 
   function findLevel(a) {
@@ -847,7 +856,7 @@
     return false;
   }
 
-  function rectNear(a, b) {
+  function rectNear(a, b, allowLoose) {
     if (!a || !b) return false;
     const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
     const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
@@ -855,9 +864,13 @@
     const cx2 = (b.left + b.right) / 2, cy2 = (b.top + b.bottom) / 2;
     // 矩形真正重叠：一定是同一处
     if (ox > 0 && oy > 0) return true;
-    // 同一行内紧挨着（头像链接与昵称链接）：头像高、昵称矮，垂直中心差可到 ~20px
-    const sameRow = Math.abs(cy1 - cy2) <= 26;
-    if (sameRow && ox > -160 && oy > -14) return true;
+    // 宽松的"同一行紧挨着"只允许用于「头像链接 ↔ 昵称链接」这一对。
+    // 楼中楼常有行高 20px 的紧凑回复，中心差 ~24px、行距仅几像素，
+    // 若无条件启用会把同一用户相邻的两条回复合并成一个标记。
+    if (allowLoose) {
+      const sameRow = Math.abs(cy1 - cy2) <= 26;
+      if (sameRow && ox > -160 && oy > -14) return true;
+    }
     // 楼中楼里上下相邻的两条回复绝不能合并（哪怕同一个 UID）
     return false;
   }
@@ -878,10 +891,13 @@
     for (const c of cands) {
       let g = null;
       for (const gg of groups) {
+        // 只有「一个头像链接 + 一个昵称链接」才允许宽松的同行合并，
+        // 否则楼中楼里紧凑相邻的多条回复会被错误合并。
+        const loose = gg.items.some((it) => !!it.isAvatar) !== !!c.isAvatar;
         // 注意：不能只凭 host 相同就合并。楼中楼里若 host 被识别成同一个大评论容器，
         // 会把同一用户在不同楼层的多条回复错误合并掉。
-        if (c.host && gg.host === c.host && rectNear(gg.rect, c.rect)) { g = gg; break; }
-        if (rectNear(gg.rect, c.rect)) { g = gg; break; }
+        if (c.host && gg.host === c.host && rectNear(gg.rect, c.rect, loose)) { g = gg; break; }
+        if (rectNear(gg.rect, c.rect, loose)) { g = gg; break; }
       }
       if (!g) { g = { host: c.host, rect: c.rect, items: [] }; groups.push(g); }
       g.items.push(c);
@@ -1471,18 +1487,35 @@
   /* ====================== 扫描 ====================== */
 
   let scanTimer = null;
+  let scanTimerFast = false;
   let layoutPending = false;
   let lastScanAt = 0;
   const SCAN_MIN_GAP = 1500; // 连续 DOM 变动时两次全量扫描的最小间隔
+  // 楼中楼展开是「插骨架 → 请求数据 → 填昵称」的异步过程，单次扫描常常太早。
+  // 突发期内做几次短间隔重扫，覆盖渲染窗口；结束后回归 8s 兜底。
+  const BURST_WINDOW = 1800;
+  const BURST_MAX_SCANS = 6;
+  let burstUntil = 0, burstScans = 0;
+
+  function noteBurst() { burstUntil = Date.now() + BURST_WINDOW; burstScans = 0; }
 
   function scheduleScan() {
     // 楼中楼展开等增量变动：先把新出现的 shadowRoot 补进缓存，再扫描
     let fresh = 0;
     try { fresh = extendShadowRoots(); } catch (e) { /* 忽略 */ }
-    if (scanTimer) return;
-    // 有真实新节点时优先快速响应（用户刚展开楼中楼），否则按节流间隔
-    const wait = fresh ? 200 : Math.max(400, SCAN_MIN_GAP - (Date.now() - lastScanAt));
-    scanTimer = setTimeout(() => { scanTimer = null; scan(); }, wait);
+    if (fresh) noteBurst();
+
+    // 抢占：已有慢速 timer 时，真实新节点可以把它升级成快速扫描，
+    // 避免「数据晚到了，但要等 1.4s 节流」表现为不显示。
+    if (scanTimer) {
+      if (fresh && !scanTimerFast) {
+        clearTimeout(scanTimer);
+        scanTimer = null;
+      } else return;
+    }
+    const wait = fresh ? 160 : Math.max(400, SCAN_MIN_GAP - (Date.now() - lastScanAt));
+    scanTimerFast = !!fresh;
+    scanTimer = setTimeout(() => { scanTimer = null; scanTimerFast = false; scan(); }, wait);
   }
 
   function requestLayout() {
@@ -1628,6 +1661,17 @@
     });
 
     layout();
+
+    // 突发期内追加几次短间隔重扫：楼中楼数据常在插骨架之后几十~几百 ms 才回来，
+    // 单次扫描太早会取不到昵称元素或拿到零尺寸矩形。仅在 DOM 变动窗口内触发，
+    // 有次数上限，不干扰稳态性能。
+    if (Date.now() < burstUntil && burstScans < BURST_MAX_SCANS) {
+      burstScans++;
+      setTimeout(() => {
+        if (scanTimer) return;   // 已有排在前面的扫描，交给它
+        try { scan(); } catch (e) { /* 忽略 */ }
+      }, 260);
+    }
   }
 
   /* ====================== 标记面板 ====================== */
