@@ -595,8 +595,11 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
          '上下相邻的两条楼中楼不会被误判为同一处');
   // 但头像+昵称仍应合并
   assert(rt.rectNear({ left: 100, top: 300, right: 148, bottom: 348, width: 48, height: 48 },
-                     { left: 160, top: 300, right: 250, bottom: 316, width: 90, height: 16 }) === true,
-         '同一行的头像链接与昵称链接仍会合并');
+                     { left: 160, top: 300, right: 250, bottom: 316, width: 90, height: 16 }, true) === true,
+         '头像↔昵称配对时仍宽松合并');
+  assert(rt.rectNear({ left: 100, top: 300, right: 148, bottom: 348, width: 48, height: 48 },
+                     { left: 160, top: 300, right: 250, bottom: 316, width: 90, height: 16 }, false) === false,
+         '非头像配对时不再宽松合并');
 
   // 收起楼中楼后锚点清理
   subList.innerHTML = '';
@@ -1062,6 +1065,84 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   assert(names().join(',') === '推广号', 'UI 合并后只剩一个标签: ' + names().join(','));
   assert(stats()[0].users === 4, '合并后推广号覆盖 4 位用户（901 重合处去重）: ' + stats()[0].users);
   assert(rowNames().join(',') === '推广号', '面板列表同步刷新');
+}
+
+/* ==================================================================== */
+/*  场景 J：楼中楼复现 —— 误判下拉 / 紧凑行合并 / 异步渲染                */
+/* ==================================================================== */
+{
+  const html = `<!doctype html><html><head><title>楼中楼复现 - 哔哩哔哩</title></head><body>
+  <div class="video-info"><h1 class="video-title">楼中楼复现</h1></div>
+  <div id="comment"><bili-comment id="j-root"></bili-comment></div>
+  </body></html>`;
+  const dom = new JSDOM(html, { url: 'https://www.bilibili.com/video/BV1GJ411x7h7', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const { window } = dom; const doc = window.document;
+  stubGM(window);
+  window.innerWidth = 1440; window.innerHeight = 900;
+
+  const root = doc.getElementById('j-root');
+  const sr = root.attachShadow({ mode: 'open' });
+  // 评论项里带 <header>、以及"更多操作"popover 类名：模拟 B站真实结构
+  sr.innerHTML = `<div class="reply-item">
+    <header class="comment-header" role="menu">
+      <a href="//space.bilibili.com/6001" class="user-name">楼主</a>
+    </header>
+    <div class="sub-reply-list" id="j-sub"></div>
+  </div>`;
+  rect(sr.querySelector('.user-name'), 160, 100, 90, 16);
+  rect(root, 90, 90, 900, 400);
+
+  await new Promise((r) => setTimeout(r, 80));
+  window.eval(src);
+  await new Promise((r) => setTimeout(r, 80));
+  const rt = window.__rt;
+  console.log('--- 场景 J：楼中楼复现 ---');
+  assert(rt.isInDropdown(sr.querySelector('.user-name')) === false,
+         '评论区里带 header/role=menu 的结构不被误判为顶部下拉框');
+  assert(Array.from(rt.targets.values()).some((x) => x.uid === '6001'),
+         '楼主标记正常显示（下拉框规则不再误伤评论区）');
+
+  // 展开 3 条紧凑楼中楼，其中 2 条同 UID
+  const sub = sr.getElementById('j-sub');
+  const mk = (uid, name, y) => {
+    const d = doc.createElement('div');
+    d.className = 'sub-reply-item';
+    d.innerHTML = `<span class="sub-reply-user-name" data-user-id="${uid}">${name}</span>`;
+    sub.appendChild(d);
+    rect(d.querySelector('.sub-reply-user-name'), 200, y, 100, 20);
+    rect(d, 190, y - 2, 700, 24);
+  };
+  mk(6011, 'A1', 200);
+  mk(6011, 'A2', 224);   // 同一 UID，紧凑相邻两行
+  mk(6012, 'B1', 248);
+  // 楼中楼容器恰好带「动态」相关类名：评论区优先应压过显式下拉排除
+  const dyn = doc.createElement('div');
+  dyn.className = 'sub-reply-item dynamic-list';
+  dyn.innerHTML = `<span class="sub-reply-user-name" data-user-id="6014">动态类名用户</span>`;
+  sub.appendChild(dyn);
+  rect(dyn.querySelector('.sub-reply-user-name'), 200, 272, 100, 20);
+  rect(dyn, 190, 270, 700, 24);
+
+  await new Promise((r) => setTimeout(r, 1000));
+  const recs = Array.from(rt.targets.values());
+  const byUid = (u) => recs.filter((x) => x.uid === u);
+  assert(byUid('6011').length === 2, '同 UID 的紧凑相邻楼中楼应有 2 个入口，实际 ' + byUid('6011').length);
+  assert(byUid('6012').length === 1, '另一用户应有 1 个入口，实际 ' + byUid('6012').length);
+  assert(byUid('6014').length === 1, '带 dynamic-list 类名的楼中楼仍显示标记（评论区优先）');
+  assert(rt.isInDropdown(dyn.querySelector('.sub-reply-user-name')) === false,
+         '评论区优先压过显式动态面板排除');
+
+  // 异步渲染：先插骨架，稍后才插入昵称元素
+  const late = doc.createElement('div');
+  late.className = 'sub-reply-item';
+  sub.appendChild(late);
+  await new Promise((r) => setTimeout(r, 300));
+  late.innerHTML = `<span class="sub-reply-user-name" data-user-id="6013">晚到昵称</span>`;
+  rect(late.querySelector('.sub-reply-user-name'), 200, 280, 100, 20);
+  rect(late, 190, 278, 700, 24);
+  await new Promise((r) => setTimeout(r, 600));
+  const lateRec = Array.from(rt.targets.values()).filter((x) => x.uid === '6013');
+  assert(lateRec.length === 1, '异步渲染的楼中楼昵称应出现标记入口，实际 ' + lateRec.length);
 }
 
 console.log(fails ? ('\nFAILED: ' + fails) : '\nALL PASS');
