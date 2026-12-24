@@ -598,8 +598,12 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
                      { left: 160, top: 300, right: 250, bottom: 316, width: 90, height: 16 }, true) === true,
          '头像↔昵称配对时仍宽松合并');
   assert(rt.rectNear({ left: 100, top: 300, right: 148, bottom: 348, width: 48, height: 48 },
-                     { left: 160, top: 300, right: 250, bottom: 316, width: 90, height: 16 }, false) === false,
-         '非头像配对时不再宽松合并');
+                     { left: 160, top: 300, right: 250, bottom: 316, width: 90, height: 16 }, false) === true,
+         '几何上是头像+昵称组合时，即便未显式允许也合并（不依赖 isAvatar 布尔）');
+  const rowA = { left: 200, top: 200, right: 300, bottom: 220, width: 100, height: 20 };
+  const rowB = { left: 200, top: 224, right: 300, bottom: 244, width: 100, height: 20 };
+  assert(rt.rectNear(rowA, rowB, false) === false, '等高的楼中楼相邻两行不合并');
+  assert(rt.rectNear(rowA, rowB, true) === false, '即便显式允许，中心差 24px 的两行也不合并');
 
   // 收起楼中楼后锚点清理
   subList.innerHTML = '';
@@ -1143,6 +1147,75 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   await new Promise((r) => setTimeout(r, 600));
   const lateRec = Array.from(rt.targets.values()).filter((x) => x.uid === '6013');
   assert(lateRec.length === 1, '异步渲染的楼中楼昵称应出现标记入口，实际 ' + lateRec.length);
+}
+
+/* ==================================================================== */
+/*  场景 K：主楼（根评论）头像 + 昵称 —— 不得重复显示两遍                  */
+/* ==================================================================== */
+{
+  const html = `<!doctype html><html><head><title>主楼重复测试 - 哔哩哔哩</title></head><body>
+  <div class="video-info"><h1 class="video-title">主楼重复测试</h1></div>
+  <div id="comment"><bili-comment id="k-root"></bili-comment></div>
+  </body></html>`;
+  const dom = new JSDOM(html, { url: 'https://www.bilibili.com/video/BV1GJ411x7h7', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const { window } = dom; const doc = window.document;
+  stubGM(window);
+  window.innerWidth = 1440; window.innerHeight = 900;
+
+  const root = doc.getElementById('k-root');
+  const sr = root.attachShadow({ mode: 'open' });
+  // 昵称链接内含 <svg> 等级图标：isAvatarLink 会把昵称也判成"头像"，
+  // 于是上一版依赖 isAvatar 配对的宽松合并失效。
+  sr.innerHTML = `<div class="reply-item">
+    <div class="user-info">
+      <a href="//space.bilibili.com/6101" class="bili-avatar"><img></a>
+      <a href="//space.bilibili.com/6101" class="user-name">主楼老哥<svg></svg></a>
+      <span class="level">Lv6</span>
+    </div>
+    <bili-rich-text><span>主楼评论内容</span></bili-rich-text>
+    <div class="sub-reply-list" id="k-sub"></div>
+  </div>`;
+  rect(sr.querySelector('.bili-avatar'), 100, 100, 48, 48);
+  rect(sr.querySelector('.user-name'), 160, 100, 100, 16);
+  rect(sr.querySelector('.level'), 265, 100, 30, 16);
+  rect(root, 90, 90, 900, 400);
+
+  await new Promise((r) => setTimeout(r, 80));
+  window.eval(src);
+  await new Promise((r) => setTimeout(r, 80));
+  const rt = window.__rt;
+  console.log('--- 场景 K：主楼重复 ---');
+  const recs = () => Array.from(rt.targets.values());
+  console.log('    DIAG 6101 anchors =', recs().filter((x) => x.uid === '6101').length,
+              ' avatarFlags =', recs().filter((x) => x.uid === '6101').map((x) => x.isAvatar));
+
+  // 展开两条楼中楼，验证修复不影响紧凑行
+  const sub = sr.getElementById('k-sub');
+  const mk = (uid, name, y) => {
+    const d = doc.createElement('div');
+    d.className = 'sub-reply-item';
+    d.innerHTML = `<span class="sub-reply-user-name" data-user-id="${uid}">${name}</span><span class="level">Lv2</span>`;
+    sub.appendChild(d);
+    rect(d.querySelector('.sub-reply-user-name'), 200, y, 100, 20);
+    rect(d.querySelector('.level'), 305, y, 26, 16);
+    rect(d, 190, y - 2, 700, 24);
+  };
+  mk(6101, '主楼老哥', 210);   // 同一 UID，楼中楼里再回一条
+  mk(6102, '路人', 234);
+  await new Promise((r) => setTimeout(r, 1000));
+
+  const main = recs().filter((x) => x.uid === '6101');
+  console.log('    DIAG after expand 6101 =', main.length, ' total =', recs().length);
+  assert(main.length === 2, '主楼 1 个 + 楼中楼 1 个，共 2 个入口（不是主楼重复两遍），实际 ' + main.length);
+
+  const overlay = doc.getElementById('rt-overlay');
+  const visibleBoxes = () => Array.from(overlay.querySelectorAll('.rt-box')).filter((b) => b.style.display !== 'none');
+  const mainBoxes = visibleBoxes().filter((b) => b.textContent.indexOf('主楼老哥') !== -1 || b.getAttribute('data-uid') === '6101');
+  console.log('    DIAG visible boxes =', visibleBoxes().length,
+              ' transforms =', visibleBoxes().map((b) => b.style.transform).join(' | '));
+  assert(visibleBoxes().length === 3, '主楼 1 个 + 楼中楼 2 个可见标记，同坐标去重未误伤，实际 ' + visibleBoxes().length);
+  const keys = visibleBoxes().map((b) => b.style.transform);
+  assert(new Set(keys).size === keys.length, '可见标记坐标互不相同，无重叠重复');
 }
 
 console.log(fails ? ('\nFAILED: ' + fails) : '\nALL PASS');
