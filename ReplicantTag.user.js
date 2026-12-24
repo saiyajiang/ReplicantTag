@@ -2,7 +2,7 @@
 // @name         ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @name:zh-CN   ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @namespace    https://github.com/saiyajiang/ReplicantTag
-// @version      1.7.2
+// @version      1.7.3
 // @description  给视频或评论对应的用户打标记：自动记录昵称与UID；标记视频时同时记录标题、BV号与视频时间，标记评论时记录评论内容。标记可下拉复用，一个用户可有多个标记；标记直接显示在评论区行右侧、视频卡片UP名右侧、播放页昵称右侧，支持隐身模式一键隐藏全部痕迹，支持导出/导入备份。采用浮层渲染，不向页面插入任何节点。支持B站视频页、用户空间页、视频卡片与评论区，后续将扩展至更多站点。本脚本由 AI 编写。
 // @description:en  Tag users behind videos or comments: auto-record nickname & UID; for videos it also keeps the title, BV id and publish date, for comments it keeps the comment text. Tags are reusable from a dropdown and a user can carry several at once. Rendered in a standalone overlay layer (no DOM injected into the page): beside the comment level badge, under video card titles, and at the left edge of the UP panel. Stealth mode hides everything, JSON export/import included. Bilibili only for now. This script is written by AI.
 // @author       saiyajiang
@@ -143,6 +143,19 @@
     '.player-container', '.bpx-player-primary-area', 'bpx-player',
     '[class*="player-wrap"]', '[class*="player-container"]', 'video',
   ];
+  // 点开的图片查看器 / 视频浮层 / 模态弹层。这类层是模态的，标记浮层不该盖在上面。
+  // 注意刻意不含普通播放页的 .bpx-player-container 等：那属于页面内容，不是"打开"的层。
+  const MEDIA_VIEWER_SEL = [
+    '[class*="image-viewer"]', '[class*="img-viewer"]', '[class*="photo-viewer"]',
+    '[class*="picture-viewer"]', '[id*="image-viewer"]', '[id*="img-viewer"]',
+    '[class*="lightbox"]', '[class*="image-preview"]', '[class*="img-preview"]',
+    '[class*="preview-image"]', '[class*="picture-preview"]', '[class*="photo-preview"]',
+    '[class*="video-preview"]', '[class*="player-modal"]', '[class*="video-modal"]',
+    '[class*="modal-player"]', '[class*="video-popup"]', '[class*="popup-player"]',
+    '[class*="bili-modal"]', '[class*="bili-dialog"]', '[class*="viewer-container"]',
+    '[role="dialog"]', '[aria-modal="true"]',
+  ];
+  const VIEWER_CACHE_TTL = 400;   // 查看器开关是瞬时状态，缓存只用来压住每帧重复查询
 
   /* ====================== 存储 ====================== */
 
@@ -405,7 +418,13 @@
       if (m.removedNodes && m.removedNodes.length) dirty = true;
     }
     if (pendingAddedNodes.length > MAX_PENDING_NODES) pendingAddedNodes.length = MAX_PENDING_NODES;
-    if (dirty) { noteBurst(); scheduleScan(); }
+    if (dirty) {
+      noteBurst();
+      scheduleScan();
+      // 查看器打开/关闭是瞬时状态：让缓存失效并立即重排，不必等扫描节流
+      invalidateViewerCache();
+      requestLayout();
+    }
   }
 
   // MutationObserver 不会跨 shadow boundary，必须给每个 shadowRoot 单独挂
@@ -1224,6 +1243,45 @@
     return out;
   }
 
+  /* ---------------- 打开的图片 / 视频查看器 ---------------- */
+
+  let viewerCache = null;
+
+  function invalidateViewerCache() { viewerCache = null; }
+
+  // B站点开评论大图、动态视频浮层、登录/图片模态框时，会插入一个覆盖视口的层。
+  // 我们的浮层 z-index 极高，会盖在查看器画面上；此时整体收起浮层，关闭后自动恢复。
+  // 判据用「语义明确的查看器/模态选择器 + 可见 + 覆盖视口中心或足够大」，
+  // 避免把普通播放页的内嵌播放器误当成"打开的层"。
+  function mediaViewerOpen(vw, vh) {
+    const now = Date.now();
+    if (viewerCache && now - viewerCache.at < VIEWER_CACHE_TTL) return viewerCache.val;
+    let opened = false;
+    const cx = vw / 2, cy = vh / 2;
+    for (const root of getShadowRoots()) {
+      // shadow 缓存里可能残留已卸载组件的 root，其中的节点不能让查看器状态"卡住"
+      if (root !== document && root.host && !root.host.isConnected) continue;
+      let els;
+      try { els = root.querySelectorAll(MEDIA_VIEWER_SEL.join(',')); } catch (e) { continue; }
+      for (const el of els) {
+        if (!el.isConnected) continue;
+        const r = rectOf(el);
+        if (!r) continue;
+        let cs = null;
+        try { cs = window.getComputedStyle(el); } catch (e) { /* 忽略 */ }
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
+        const coversCenter = r.left <= cx && r.right >= cx && r.top <= cy && r.bottom >= cy;
+        const big = r.width >= vw * 0.4 && r.height >= vh * 0.4;
+        if (!coversCenter && !big) continue;
+        opened = true;
+        break;
+      }
+      if (opened) break;
+    }
+    viewerCache = { at: now, val: opened };
+    return opened;
+  }
+
   // 定位参考元素
   function refRects(rec) {
     const a = rec.a;
@@ -1420,6 +1478,8 @@
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    // 打开的图片 / 视频查看器是模态层：整体收起浮层，不遮挡画面
+    if (mediaViewerOpen(vw, vh)) { overlay.style.display = 'none'; return; }
     // 网页全屏（B站用 CSS 铺满播放器，不走 Fullscreen API）：逐标记避开播放器区域
     const playerAreas = playerRects(vw, vh);
 
@@ -2482,7 +2542,7 @@
 
     // 进入 / 退出真全屏，以及 B站网页全屏（给 html 加 class）时立即重算，
     // 避免标记滞留或无法及时恢复
-    const onFsChange = () => { invalidatePlayerEls(); requestLayout(); };
+    const onFsChange = () => { invalidatePlayerEls(); invalidateViewerCache(); requestLayout(); };
     ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange']
       .forEach((ev) => { try { document.addEventListener(ev, onFsChange); } catch (e) { /* 忽略 */ } });
     try {
@@ -2496,6 +2556,14 @@
 
     // 定时兜底：应对纯 CSS 布局变化与懒加载（频率已下调，主要靠 MutationObserver）
     setInterval(() => { scan(); }, SCAN_INTERVAL);
+
+    // 有些查看器是预置节点、靠 style/class 切换显隐（不插入 DOM，MutationObserver 收不到）。
+    // 轻量轮询只在「打开状态变化」时触发一次重排，稳态几乎零开销。
+    let lastViewerOpen = false;
+    setInterval(() => {
+      const v = mediaViewerOpen(window.innerWidth || 0, window.innerHeight || 0);
+      if (v !== lastViewerOpen) { lastViewerOpen = v; requestLayout(); }
+    }, 500);
 
     window.addEventListener('keydown', (e) => {
       if (e.altKey && e.shiftKey && (e.key === 'M' || e.key === 'm')) { e.preventDefault(); toggleStealth(); }
@@ -2622,5 +2690,7 @@
     renameTag: renameTag,
     deleteTagGlobally: deleteTagGlobally,
     openManager: openManager,
+    mediaViewerOpen: mediaViewerOpen,
+    invalidateViewerCache: invalidateViewerCache,
   };
 })();
