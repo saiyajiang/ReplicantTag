@@ -1218,6 +1218,130 @@ function assert(cond, msg) { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (
   assert(new Set(keys).size === keys.length, '可见标记坐标互不相同，无重叠重复');
 }
 
+/* ==================================================================== */
+/*  场景 L：打开的图片 / 视频查看器 —— 标记不得遮挡画面                    */
+/* ==================================================================== */
+{
+  const html = `<!doctype html><html><head><title>查看器测试 - 哔哩哔哩</title></head><body>
+  <div class="video-info"><h1 class="video-title">查看器测试</h1></div>
+  <div class="bpx-player-container" id="l-player"></div>
+  <div id="comment"><bili-comment id="l-cmt"></bili-comment></div>
+  </body></html>`;
+  const dom = new JSDOM(html, { url: 'https://www.bilibili.com/video/BV1GJ411x7h7', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const { window } = dom; const doc = window.document;
+  const { mem } = stubGM(window);
+  window.innerWidth = 1440; window.innerHeight = 900;
+
+  // 普通播放页内嵌播放器：覆盖视口中心且很大，但不该被当成"打开"的查看器
+  rect(doc.getElementById('l-player'), 0, 0, 1000, 600);
+
+  const cmt = doc.getElementById('l-cmt');
+  const sr = cmt.attachShadow({ mode: 'open' });
+  sr.innerHTML = `<div class="comment-wrap">
+    <div class="user-info"><a href="//space.bilibili.com/6201" class="user-name">观众甲</a><span class="level">Lv4</span></div>
+    <bili-rich-text><span>查看器测试评论</span></bili-rich-text>
+  </div>`;
+  rect(sr.querySelector('.user-name'), 160, 700, 90, 16);
+  rect(sr.querySelector('.level'), 255, 700, 30, 16);
+  rect(cmt, 90, 690, 900, 100);
+
+  await new Promise((r) => setTimeout(r, 80));
+  window.eval(src);
+  await new Promise((r) => setTimeout(r, 80));
+
+  const rt = window.__rt;
+  const overlay = doc.getElementById('rt-overlay');
+  const vis = () => Array.from(overlay.querySelectorAll('.rt-box')).filter((b) => b.style.display !== 'none').length;
+  console.log('--- 场景 L：图片 / 视频查看器 ---');
+  assert(rt.mediaViewerOpen(1440, 900) === false, '普通播放页内嵌播放器不被误判为查看器');
+  assert(overlay.style.display !== 'none', '初始浮层正常显示');
+  assert(vis() === 1, '评论区标记正常可见，实际 ' + vis());
+  assert(rt.targets.size === 1, '锚点数量正确');
+
+  // === 打开图片查看器（light DOM 模态层） ===
+  const viewer = doc.createElement('div');
+  viewer.className = 'bili-image-viewer';
+  viewer.setAttribute('style', 'position:fixed;left:0;top:0;width:100%;height:100%');
+  viewer.innerHTML = '<img>';
+  doc.body.appendChild(viewer);
+  rect(viewer, 0, 0, 1440, 900);
+  await new Promise((r) => setTimeout(r, 150));
+  assert(rt.mediaViewerOpen(1440, 900) === true, '检测到图片查看器已打开');
+  assert(overlay.style.display === 'none', '图片查看器打开时浮层整体收起，不遮挡画面');
+  assert(rt.targets.size === 1, '收起浮层不清理锚点，数据保留');
+
+  // === 关闭查看器：自动恢复 ===
+  viewer.remove();
+  rt.invalidateViewerCache();
+  await new Promise((r) => setTimeout(r, 150));
+  assert(rt.mediaViewerOpen(1440, 900) === false, '查看器关闭后状态复位');
+  assert(overlay.style.display !== 'none', '查看器关闭后浮层恢复');
+  assert(vis() === 1, '标记重新可见，实际 ' + vis());
+
+  // === 视频浮层：role=dialog 且位于 shadowRoot 内 ===
+  const wc = doc.createElement('bili-video-modal');
+  doc.body.appendChild(wc);
+  const wsr = wc.attachShadow({ mode: 'open' });
+  wsr.innerHTML = '<div role="dialog"><video></video></div>';
+  const dlg = wsr.querySelector('[role="dialog"]');
+  rect(dlg, 0, 0, 1440, 900);
+  rect(wc, 0, 0, 1440, 900);
+  rt.invalidateViewerCache();
+  await new Promise((r) => setTimeout(r, 150));
+  assert(rt.shadowRoots().indexOf(wsr) !== -1, '新组件的 shadowRoot 被增量发现');
+  assert(rt.mediaViewerOpen(1440, 900) === true, 'shadowRoot 内的视频模态层也能检测到');
+  assert(overlay.style.display === 'none', '视频浮层打开时标记不遮挡');
+
+  wc.remove();
+  rt.invalidateViewerCache();
+  await new Promise((r) => setTimeout(r, 150));
+  assert(overlay.style.display !== 'none', '视频浮层关闭后恢复');
+
+  // === 隐藏态的模态容器不算（rect 为 0） ===
+  const hiddenDlg = doc.createElement('div');
+  hiddenDlg.setAttribute('aria-modal', 'true');
+  hiddenDlg.setAttribute('style', 'display:none');
+  doc.body.appendChild(hiddenDlg);
+  rt.invalidateViewerCache();
+  assert(rt.mediaViewerOpen(1440, 900) === false, '隐藏的模态容器不误触发收起');
+  assert(overlay.style.display !== 'none', '隐藏模态框时标记照常显示');
+  hiddenDlg.remove();
+
+  // === body 类名变化（B站查看器常加 no-scroll）不应误伤 ===
+  doc.body.className = 'no-scroll';
+  rt.invalidateViewerCache();
+  await new Promise((r) => setTimeout(r, 120));
+  assert(overlay.style.display !== 'none', '仅 body 类名变化不误收起浮层');
+  doc.body.className = '';
+
+  // === 预置节点靠 style 切换显隐（无 DOM 插入，MutationObserver 收不到） ===
+  const preset = doc.createElement('div');
+  preset.className = 'image-preview';
+  preset.setAttribute('style', 'display:none');
+  doc.body.appendChild(preset);
+  rect(preset, 0, 0, 1440, 900);
+  rt.invalidateViewerCache();
+  assert(rt.mediaViewerOpen(1440, 900) === false, '预置查看器隐藏时状态为关');
+  preset.setAttribute('style', 'display:block;position:fixed;left:0;top:0;width:100%;height:100%');
+  await new Promise((r) => setTimeout(r, 700)); // 等轮询周期
+  assert(rt.mediaViewerOpen(1440, 900) === true, '纯 style 切换也能被轮询检测到');
+  assert(overlay.style.display === 'none', '预置查看器显示后浮层收起');
+  preset.setAttribute('style', 'display:none');
+  await new Promise((r) => setTimeout(r, 700));
+  assert(overlay.style.display !== 'none', '预置查看器再次隐藏后浮层恢复');
+  preset.remove();
+
+  // === 全屏与查看器逻辑互不冲突 ===
+  let fsEl = doc.getElementById('l-player');
+  Object.defineProperty(doc, 'fullscreenElement', { configurable: true, get: () => fsEl });
+  rt.layout();
+  assert(overlay.style.display === 'none', '真全屏仍整体收起');
+  fsEl = null;
+  rt.layout();
+  assert(overlay.style.display !== 'none', '退出真全屏后恢复');
+  assert(vis() === 1, '回归：最终标记正常可见');
+}
+
 console.log(fails ? ('\nFAILED: ' + fails) : '\nALL PASS');
 process.exit(fails ? 1 : 0);
 })();
