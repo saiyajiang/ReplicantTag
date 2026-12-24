@@ -2,7 +2,7 @@
 // @name         ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @name:zh-CN   ReplicantTag · 用户标记器（昵称/UID · 视频/评论留痕）
 // @namespace    https://github.com/saiyajiang/ReplicantTag
-// @version      1.7.1
+// @version      1.7.2
 // @description  给视频或评论对应的用户打标记：自动记录昵称与UID；标记视频时同时记录标题、BV号与视频时间，标记评论时记录评论内容。标记可下拉复用，一个用户可有多个标记；标记直接显示在评论区行右侧、视频卡片UP名右侧、播放页昵称右侧，支持隐身模式一键隐藏全部痕迹，支持导出/导入备份。采用浮层渲染，不向页面插入任何节点。支持B站视频页、用户空间页、视频卡片与评论区，后续将扩展至更多站点。本脚本由 AI 编写。
 // @description:en  Tag users behind videos or comments: auto-record nickname & UID; for videos it also keeps the title, BV id and publish date, for comments it keeps the comment text. Tags are reusable from a dropdown and a user can carry several at once. Rendered in a standalone overlay layer (no DOM injected into the page): beside the comment level badge, under video card titles, and at the left edge of the UP panel. Stealth mode hides everything, JSON export/import included. Bilibili only for now. This script is written by AI.
 // @author       saiyajiang
@@ -864,13 +864,19 @@
     const cx2 = (b.left + b.right) / 2, cy2 = (b.top + b.bottom) / 2;
     // 矩形真正重叠：一定是同一处
     if (ox > 0 && oy > 0) return true;
-    // 宽松的"同一行紧挨着"只允许用于「头像链接 ↔ 昵称链接」这一对。
-    // 楼中楼常有行高 20px 的紧凑回复，中心差 ~24px、行距仅几像素，
-    // 若无条件启用会把同一用户相邻的两条回复合并成一个标记。
-    if (allowLoose) {
-      const sameRow = Math.abs(cy1 - cy2) <= 26;
-      if (sameRow && ox > -160 && oy > -14) return true;
-    }
+
+    // 头像(约 48px 高) 与昵称(约 16px 高) 的典型组合：两者不重叠但垂直相交、
+    // 水平相邻。用**几何差异**识别，而不依赖 isAvatarLink 的布尔结果——
+    // B站昵称链接里常内嵌 <svg> 等级图标 / 祖先带 face|avatar 类名，
+    // 会把昵称也判成"头像"，导致两个候选都不满足"头像↔昵称配对"而各留一个锚点，
+    // 主楼标记因此重复显示两遍。
+    const sizeMismatch = (a.height > b.height * 2) || (b.height > a.height * 2);
+    if (sizeMismatch && oy > 0 && ox > -160) return true;
+
+    // 兜底：同一水平行且几乎等高时，只有显式允许才宽松合并（阈值收紧，
+    // 楼中楼相邻两行中心差 ~24px 不会被误并）
+    if (allowLoose && Math.abs(cy1 - cy2) <= 12 && ox > -160 && oy > -6) return true;
+
     // 楼中楼里上下相邻的两条回复绝不能合并（哪怕同一个 UID）
     return false;
   }
@@ -891,13 +897,17 @@
     for (const c of cands) {
       let g = null;
       for (const gg of groups) {
-        // 只有「一个头像链接 + 一个昵称链接」才允许宽松的同行合并，
-        // 否则楼中楼里紧凑相邻的多条回复会被错误合并。
-        const loose = gg.items.some((it) => !!it.isAvatar) !== !!c.isAvatar;
+        // 与组内**所有**项比较（而非只比组首项）：主楼常有头像+昵称+等级等多个候选，
+        // 组首矩形不一定与后来的那个相邻。
         // 注意：不能只凭 host 相同就合并。楼中楼里若 host 被识别成同一个大评论容器，
         // 会把同一用户在不同楼层的多条回复错误合并掉。
-        if (c.host && gg.host === c.host && rectNear(gg.rect, c.rect, loose)) { g = gg; break; }
-        if (rectNear(gg.rect, c.rect, loose)) { g = gg; break; }
+        let hit = false;
+        for (const it of gg.items) {
+          const loose = !!it.isAvatar !== !!c.isAvatar ||
+            ((it.rect && c.rect) && ((it.rect.height > c.rect.height * 2) || (c.rect.height > it.rect.height * 2)));
+          if (rectNear(it.rect, c.rect, loose)) { hit = true; break; }
+        }
+        if (hit) { g = gg; break; }
       }
       if (!g) { g = { host: c.host, rect: c.rect, items: [] }; groups.push(g); }
       g.items.push(c);
@@ -1460,17 +1470,23 @@
 
     /* ---- 阶段 2：只写。批量应用样式 ---- */
     const shown = [];
+    // 同坐标去重：多个锚点若算到完全相同的 (left, top)，只显示一个。
+    // 典型场景是同一条评论里的头像链接与昵称链接——它们的 container 相同，
+    // mode:'right' 会把两者都放到行右侧同一位置，视觉上就是"标记重复显示两遍"。
+    const occupied = new Set();
     for (const j of jobs) {
       const rec = j.rec, box = j.box;
       if (j.hide) { box.style.display = 'none'; continue; }
       box.style.display = '';
       const bw = rec.bw || 40, bh = rec.bh || 18;
       const pos = computePos(j.rects.mode, j.rects, bw, bh, vw);
+      const key = pos.left + ',' + pos.top;
       // 全屏 / 网页全屏：落在大播放器矩形内的标记一律隐藏，不盖到视频画面上
-      if (collides(pos.left, pos.top, bw, bh, playerAreas)) {
+      if (collides(pos.left, pos.top, bw, bh, playerAreas) || occupied.has(key)) {
         box.style.display = 'none';
         continue;
       }
+      occupied.add(key);
       if (pos.maxW) box.style.maxWidth = pos.maxW + 'px';
       else box.style.maxWidth = '';
       box.style.transform = 'translate(' + pos.left + 'px,' + pos.top + 'px)';
